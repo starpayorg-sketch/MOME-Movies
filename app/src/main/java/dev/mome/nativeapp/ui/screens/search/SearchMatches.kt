@@ -164,8 +164,6 @@ private fun providerName(provider: ProviderExtension) = provider.displayName.ifB
 
 private data class TitleResult(val title: String, val artwork: String, val detail: String, val onOpen: () -> Unit)
 
-private data class TitleResult(val title: String, val artwork: String, val detail: String, val onOpen: () -> Unit)
-
 @Composable
 private fun TitleResultHeader(title: String) {
     Text(
