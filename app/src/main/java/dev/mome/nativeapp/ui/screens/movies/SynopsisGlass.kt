@@ -249,17 +249,17 @@ private fun buildBackdropSampleEffect(
     density: Float,
     lens: Boolean,
     shaderCache: Any?,
-): RenderEffect {
-    val radius = (if (lens) 9f else 22f) * density
+): RenderEffect? = runCatching {
+    val radius = ((if (lens) 9f else 22f) * density).coerceAtLeast(1f)
     val blur = momeBlurEffect(radius)
     if (lens && Build.VERSION.SDK_INT >= 33 && shaderCache != null && width > 0 && height > 0) {
         setMomeAgslUniform(shaderCache, "extent", width.toFloat(), height.toFloat())
         setMomeAgslUniform(shaderCache, "strength", 3.2f * density)
         val refract = momeAgslEffect(shaderCache, "content")
-        return momeChainEffect(refract, blur).asComposeRenderEffect()
+        return@runCatching momeChainEffect(refract, blur).asComposeRenderEffect()
     }
-    return blur.asComposeRenderEffect()
-}
+    blur.asComposeRenderEffect()
+}.getOrNull()
 
 private val sharedSynopsisLensShader: Any? by lazy {
     if (Build.VERSION.SDK_INT >= 33) createMomeAgsl(synopsisLensShader) else null
@@ -280,8 +280,10 @@ internal fun BackdropSample(layer: GraphicsLayer, origin: Offset, modifier: Modi
             .onSizeChanged { bounds = it }
             .graphicsLayer { renderEffect = effect },
     ) {
-        val offset = position - origin
-        translate(-offset.x, -offset.y) { drawLayer(layer) }
+        if (layer.size.width > 0 && layer.size.height > 0) {
+            val offset = position - origin
+            translate(-offset.x, -offset.y) { drawLayer(layer) }
+        }
     }
 }
 
@@ -296,9 +298,9 @@ private const val synopsisLensShader = """
         float halfStraight = max(0.0, extent.x * 0.5 - r);
         float nearest = clamp(centered.x, -halfStraight, halfStraight);
         float2 radial = float2(centered.x - nearest, centered.y);
-        float distance = length(radial);
-        float rim = smoothstep(r * 0.50, r, distance);
-        float2 shift = radial / max(distance, 0.01) * strength * rim * rim;
+        float radialDist = length(radial);
+        float rim = smoothstep(r * 0.50, r, radialDist);
+        float2 shift = radial / max(radialDist, 0.01) * strength * rim * rim;
         float2 lo = float2(0.0);
         float2 hi = extent - float2(1.0);
         half4 mid = content.eval(clamp(p - shift, lo, hi));

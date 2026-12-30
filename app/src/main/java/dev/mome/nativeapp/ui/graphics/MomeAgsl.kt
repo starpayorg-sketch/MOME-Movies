@@ -78,26 +78,28 @@ import kotlin.math.sin
 // ---------------------------------------------------------------------------
 
 @RequiresApi(33)
-internal fun createMomeAgsl(source: String): Any = android.graphics.RuntimeShader(source)
+internal fun createMomeAgsl(source: String): Any? = runCatching {
+    android.graphics.RuntimeShader(source)
+}.getOrNull()
 
 @RequiresApi(33)
-internal fun setMomeAgslUniform(shader: Any, name: String, v1: Float) {
-    (shader as android.graphics.RuntimeShader).setFloatUniform(name, v1)
+internal fun setMomeAgslUniform(shader: Any?, name: String, v1: Float) {
+    (shader as? android.graphics.RuntimeShader)?.setFloatUniform(name, v1)
 }
 
 @RequiresApi(33)
-internal fun setMomeAgslUniform(shader: Any, name: String, v1: Float, v2: Float) {
-    (shader as android.graphics.RuntimeShader).setFloatUniform(name, v1, v2)
+internal fun setMomeAgslUniform(shader: Any?, name: String, v1: Float, v2: Float) {
+    (shader as? android.graphics.RuntimeShader)?.setFloatUniform(name, v1, v2)
 }
 
 @RequiresApi(33)
-internal fun setMomeAgslUniform(shader: Any, name: String, v1: Float, v2: Float, v3: Float, v4: Float) {
-    (shader as android.graphics.RuntimeShader).setFloatUniform(name, v1, v2, v3, v4)
+internal fun setMomeAgslUniform(shader: Any?, name: String, v1: Float, v2: Float, v3: Float, v4: Float) {
+    (shader as? android.graphics.RuntimeShader)?.setFloatUniform(name, v1, v2, v3, v4)
 }
 
 @RequiresApi(33)
-internal fun setMomeAgslUniformArray(shader: Any, name: String, values: FloatArray) {
-    (shader as android.graphics.RuntimeShader).setFloatUniform(name, values)
+internal fun setMomeAgslUniformArray(shader: Any?, name: String, values: FloatArray) {
+    (shader as? android.graphics.RuntimeShader)?.setFloatUniform(name, values)
 }
 
 @RequiresApi(33)
@@ -109,7 +111,7 @@ internal fun momeAgslEffect(shader: Any, inputName: String): android.graphics.Re
 
 @RequiresApi(31)
 internal fun momeBlurEffect(radius: Float): android.graphics.RenderEffect =
-    android.graphics.RenderEffect.createBlurEffect(radius, radius, Shader.TileMode.CLAMP)
+    android.graphics.RenderEffect.createBlurEffect(radius.coerceAtLeast(0.5f), radius.coerceAtLeast(0.5f), Shader.TileMode.CLAMP)
 
 @RequiresApi(31)
 internal fun momeChainEffect(outer: android.graphics.RenderEffect, inner: android.graphics.RenderEffect): android.graphics.RenderEffect =
@@ -211,18 +213,22 @@ internal fun smoothstepColorStops(
 // Quadratic Progressive Variable Blur (AGSL on API 33+, Smooth Fallback API 31+)
 // ---------------------------------------------------------------------------
 
-private val sharedVariableBlurShader: Any? by lazy {
+private val sharedVariableBlurHorizShader: Any? by lazy {
     if (Build.VERSION.SDK_INT >= 33) createMomeAgsl(VARIABLE_BLUR_AGSL) else null
 }
 
-private const val TapsPerSide = 10
+private val sharedVariableBlurVertShader: Any? by lazy {
+    if (Build.VERSION.SDK_INT >= 33) createMomeAgsl(VARIABLE_BLUR_AGSL) else null
+}
 
-private fun tapWeight(i: Int): Float = exp(-0.045f * i * i)
+private const val TapsPerSide = 8
+
+private fun tapWeight(i: Int): Float = exp(-0.065f * i * i)
 
 private fun variableTapLoop(): String {
     val sb = StringBuilder()
     for (i in 1..TapsPerSide) {
-        val w = tapWeight(i)
+        val w = java.lang.String.format(java.util.Locale.US, "%.6f", tapWeight(i))
         sb.append("q1 = p + stepVec * $i.0; q2 = p - stepVec * $i.0; ")
         sb.append("in1 = inside(q1, edge) * $w; in2 = inside(q2, edge) * $w; ")
         sb.append("sum += float4(content.eval(q1)) * in1 + float4(content.eval(q2)) * in2; ")
@@ -251,7 +257,7 @@ half4 main(float2 p) {
     if (radius < 0.35) return content.eval(p);
     float stepPx = max(radius * 0.28, 0.4);
     float2 stepVec = dir * stepPx;
-    float2 edge = 1.0 / max(stepVec, float2(1.0));
+    float2 edge = float2(1.0) / max(stepVec, float2(1.0));
     float4 sum = float4(content.eval(p));
     float total = 1.0;
     float2 q1; float2 q2; float in1; float in2;
@@ -261,19 +267,28 @@ half4 main(float2 p) {
 """
 
 @RequiresApi(33)
-internal fun buildProgressiveBlurEffect(width: Float, height: Float, maxRadius: Float, growDown: Boolean, ramp: Float): RenderEffect? {
-    if (width < 2f || height < 2f || maxRadius < 0.5f) return null
-    val shader = sharedVariableBlurShader ?: return null
-    setMomeAgslUniform(shader, "size", width, height)
-    setMomeAgslUniform(shader, "maxRadius", maxRadius.coerceAtMost(48f))
-    setMomeAgslUniform(shader, "growDown", if (growDown) 1f else 0f)
-    setMomeAgslUniform(shader, "ramp", ramp.coerceIn(0.05f, 1f))
-    setMomeAgslUniform(shader, "dir", 1f, 0f)
-    val horiz = momeAgslEffect(shader, "content")
-    setMomeAgslUniform(shader, "dir", 0f, 1f)
-    val vert = momeAgslEffect(shader, "content")
-    return momeChainEffect(vert, horiz).asComposeRenderEffect()
-}
+internal fun buildProgressiveBlurEffect(width: Float, height: Float, maxRadius: Float, growDown: Boolean, ramp: Float): RenderEffect? = runCatching {
+    if (width < 2f || height < 2f || maxRadius < 0.5f) return@runCatching null
+    val shaderH = sharedVariableBlurHorizShader ?: return@runCatching null
+    val shaderV = sharedVariableBlurVertShader ?: return@runCatching null
+    val clampedRadius = maxRadius.coerceAtMost(48f)
+    val grow = if (growDown) 1f else 0f
+    val clampedRamp = ramp.coerceIn(0.05f, 1f)
+    setMomeAgslUniform(shaderH, "size", width, height)
+    setMomeAgslUniform(shaderH, "maxRadius", clampedRadius)
+    setMomeAgslUniform(shaderH, "growDown", grow)
+    setMomeAgslUniform(shaderH, "ramp", clampedRamp)
+    setMomeAgslUniform(shaderH, "dir", 1f, 0f)
+    val horiz = momeAgslEffect(shaderH, "content")
+
+    setMomeAgslUniform(shaderV, "size", width, height)
+    setMomeAgslUniform(shaderV, "maxRadius", clampedRadius)
+    setMomeAgslUniform(shaderV, "growDown", grow)
+    setMomeAgslUniform(shaderV, "ramp", clampedRamp)
+    setMomeAgslUniform(shaderV, "dir", 0f, 1f)
+    val vert = momeAgslEffect(shaderV, "content")
+    momeChainEffect(vert, horiz).asComposeRenderEffect()
+}.getOrNull()
 
 /**
  * Applies a Mochy-style quadratic progressive blur growing smoothly over [ramp] (0..1)
@@ -332,7 +347,12 @@ private class MomeLensNode(var at: DrawScope.() -> MomeLens?) : Modifier.Node(),
 
     override fun ContentDrawScope.draw() {
         val lens = at()
-        if (lens == null || lens.amount < 0.01f || Build.VERSION.SDK_INT < 33) {
+        val effect = if (lens == null || lens.amount < 0.01f || Build.VERSION.SDK_INT < 33 || size.width < 2f || size.height < 2f) {
+            null
+        } else {
+            buildMomeLensEffect(lens, ceil(12.dp.toPx()), 1.dp.toPx(), 7.dp.toPx())
+        }
+        if (effect == null) {
             drawContent()
             return
         }
@@ -342,23 +362,23 @@ private class MomeLensNode(var at: DrawScope.() -> MomeLens?) : Modifier.Node(),
             translate(room, room) { this@draw.drawContent() }
         }
         held.topLeft = IntOffset(-room.roundToInt(), -room.roundToInt())
-        held.renderEffect = buildMomeLensEffect(lens, room, 1.dp.toPx(), 7.dp.toPx())
+        held.renderEffect = effect
         drawLayer(held)
     }
 }
 
 @RequiresApi(33)
-private fun buildMomeLensEffect(lens: MomeLens, room: Float, line: Float, soft: Float): RenderEffect? {
-    val shader = sharedMomeLens.value ?: return null
+private fun buildMomeLensEffect(lens: MomeLens, room: Float, line: Float, soft: Float): RenderEffect? = runCatching {
+    val shader = sharedMomeLens.value ?: return@runCatching null
     setMomeAgslUniform(shader, "box", lens.box.left + room, lens.box.top + room, lens.box.right + room, lens.box.bottom + room)
     setMomeAgslUniform(shader, "bend", lens.ends * lens.box.height * lens.amount, lens.bend * lens.box.height * lens.amount)
     setMomeAgslUniform(shader, "amount", lens.amount.coerceAtMost(1f))
     setMomeAgslUniform(shader, "shade", lens.shade)
     setMomeAgslUniform(shader, "body", lens.body)
     setMomeAgslUniform(shader, "line", line)
-    setMomeAgslUniform(shader, "soft", soft)
-    return momeAgslEffect(shader, "content").asComposeRenderEffect()
-}
+    setMomeAgslUniform(shader, "soft", soft.coerceAtLeast(1f))
+    momeAgslEffect(shader, "content").asComposeRenderEffect()
+}.getOrNull()
 
 private const val MOME_LENS_AGSL = """
 uniform shader content;
@@ -373,40 +393,40 @@ uniform float soft;
 half4 main(float2 p) {
     float2 middle = (box.xy + box.zw) * 0.5;
     float2 reach = (box.zw - box.xy) * 0.5;
-    float round = reach.y;
+    float pillRadius = reach.y;
     float2 from = p - middle;
-    float2 out2 = max(abs(from) - reach + round, float2(0.0));
+    float2 out2 = max(abs(from) - reach + pillRadius, float2(0.0));
     float far = length(out2);
-    float edge = far - round;
+    float edge = far - pillRadius;
     half4 plain = content.eval(p);
-    float fall = clamp(1.0 - max(edge, 0.0) / soft, 0.0, 1.0);
+    float fall = clamp(1.0 - max(edge, 0.0) / max(soft, 1.0), 0.0, 1.0);
     float dark = 0.18 * amount * fall * fall;
-    half4 outside = half4(plain.rgb * (1.0 - dark), plain.a + dark * (1.0 - plain.a));
+    half4 outside = half4(plain.rgb * half(1.0 - dark), plain.a + half(dark) * (half(1.0) - plain.a));
     if (edge > 1.0) return outside;
 
-    float2 normal = far > 0.001 ? out2 / far * sign(from) : float2(0.0);
-    float u = clamp(far / max(round, 1.0), 0.0, 1.0);
-    float2 pull = normal * bend * (1.0 - sqrt(max(1.0 - u * u, 0.0)));
-    float split = 0.095 * abs(normal.x);
+    float2 edgeNormal = far > 0.001 ? out2 / far * sign(from) : float2(0.0);
+    float u = clamp(far / max(pillRadius, 1.0), 0.0, 1.0);
+    float2 pull = edgeNormal * bend * (1.0 - sqrt(max(1.0 - u * u, 0.0)));
+    float split = 0.095 * abs(edgeNormal.x);
     half4 seen = content.eval(p + pull);
-    half4 red = (content.eval(p + pull * (1.0 + split)) + content.eval(p + pull * (1.0 + split * 2.0)) + seen) / 3.0;
-    half4 blue = (content.eval(p + pull * (1.0 - split)) + content.eval(p + pull * (1.0 - split * 2.0)) + seen) / 3.0;
+    half4 red = (content.eval(p + pull * (1.0 + split)) + content.eval(p + pull * (1.0 + split * 2.0)) + seen) / half(3.0);
+    half4 blue = (content.eval(p + pull * (1.0 - split)) + content.eval(p + pull * (1.0 - split * 2.0)) + seen) / half(3.0);
     half4 glass = half4(red.r, seen.g, blue.b, max(seen.a, max(red.r, max(seen.g, blue.b))));
 
     float down = clamp((p.y - box.y) / max(box.w - box.y, 1.0), 0.0, 1.0);
-    float dim = shade * amount * max(1.0 - smoothstep(0.2, 0.55, down), abs(normal.x) * u * u);
-    glass.rgb *= 1.0 - dim;
-    float veil = body * amount * (1.0 - glass.a);
-    glass = half4(glass.rgb + veil, glass.a + veil);
+    float dim = shade * amount * max(1.0 - smoothstep(0.2, 0.55, down), abs(edgeNormal.x) * u * u);
+    glass.rgb *= half(1.0 - dim);
+    half veil = half(body * amount) * (half(1.0) - glass.a);
+    glass = half4(glass.rgb + half3(veil), glass.a + veil);
 
-    half4 back = content.eval(p - normal * round * 0.36);
-    float flat2 = normal.y * normal.y * (1.0 - smoothstep(0.25, 1.0, abs(from.x) / max(reach.x, 1.0)));
-    float grey = dot(back.rgb, half3(0.3, 0.55, 0.15));
-    half3 rim = mix(back.rgb, half3(grey), 0.72 * flat2) * (0.78 + 0.9 * flat2) + 0.08 * normal.y * normal.y;
-    float on = (1.0 - smoothstep(line * 0.4, line * 1.3, -edge)) * amount;
-    glass = half4(mix(glass.rgb, min(rim, half3(1.0)), on), mix(glass.a, 1.0, on));
+    half4 back = content.eval(p - edgeNormal * pillRadius * 0.36);
+    float flat2 = edgeNormal.y * edgeNormal.y * (1.0 - smoothstep(0.25, 1.0, abs(from.x) / max(reach.x, 1.0)));
+    half grey = dot(back.rgb, half3(0.3, 0.55, 0.15));
+    half3 rim = mix(back.rgb, half3(grey), half(0.72 * flat2)) * half(0.78 + 0.9 * flat2) + half3(half(0.08 * edgeNormal.y * edgeNormal.y));
+    half on = half((1.0 - smoothstep(line * 0.4, line * 1.3, -edge)) * amount);
+    glass = half4(mix(glass.rgb, min(rim, half3(1.0)), on), mix(glass.a, half(1.0), on));
 
-    float cover = clamp(0.5 - edge, 0.0, 1.0);
+    half cover = half(clamp(0.5 - edge, 0.0, 1.0));
     return mix(outside, glass, cover);
 }
 """

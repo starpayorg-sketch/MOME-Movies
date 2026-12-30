@@ -230,13 +230,14 @@ internal class MomeHaptics(private val view: View?) {
     }
 }
 
-private fun Context.resolveMomeVibrator(): Vibrator? =
+private fun Context.resolveMomeVibrator(): Vibrator? = runCatching {
     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
         getSystemService(VibratorManager::class.java)?.defaultVibrator
     } else {
         @Suppress("DEPRECATION")
         getSystemService(Context.VIBRATOR_SERVICE) as? Vibrator
     }
+}.getOrNull()
 
 @Composable
 internal fun rememberMomeHaptics(): MomeHaptics {

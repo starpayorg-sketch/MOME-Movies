@@ -226,7 +226,7 @@ private fun FloatingPillNavigationBar(
                     .drawBehind {
                         val indicatorLeft = padPx + animatedIdx * slotW + 3f
                         val indicatorTop = 6.dp.toPx()
-                        val indicatorH = size.height - indicatorTop * 2f
+                        val indicatorH = (size.height - indicatorTop * 2f).coerceAtLeast(1f)
                         val indicatorW = (slotW - 6f).coerceAtLeast(1f)
                         val r = androidx.compose.ui.geometry.CornerRadius(24.dp.toPx(), 24.dp.toPx())
                         drawRoundRect(
@@ -744,7 +744,7 @@ internal fun HomeActions(
                     }
                 },
         ) {
-            if (backdrop != null) {
+            if (backdrop != null && scrollFraction() > 0.01f) {
                 BackdropSample(backdrop, origin, Modifier.matchParentSize(), lens = false)
             }
             Box(

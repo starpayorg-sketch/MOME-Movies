@@ -286,9 +286,9 @@ fun MomeApp() {
             Box(
                 Modifier
                     .fillMaxSize()
-                    .padding(bottom = if (dynamicHomeScreen) 0.dp else padding.calculateBottomPadding())
-                    .then(recordContent)
+                    .padding(bottom = if (dynamicHomeScreen) 0.dp else padding.calculateBottomPadding()),
             ) {
+            Box(Modifier.fillMaxSize().then(recordContent)) {
             val movie = selected
             when {
                 selectedProviderContent != null -> ProviderContentScreen(
@@ -379,6 +379,13 @@ fun MomeApp() {
                     }) { Text("Retry providers") }
                 }
             }
+            androidx.compose.ui.viewinterop.AndroidView(
+                factory = { providerRuntime.createWebView(it) },
+                modifier = Modifier.size(1.dp).alpha(0f),
+                update = {},
+            )
+            if (!showSplash) ProviderChallengeDialog(providerRuntime)
+            }
             if (tab == Tab.Home && selected == null && selectedProviderContent == null &&
                 selectedGenre == null && collection == null) {
                 HomeActions(
@@ -387,8 +394,8 @@ fun MomeApp() {
                     openCast = { castState.controllerSheetOpen = true },
                     isCasting = castState.isConnected,
                     scrollFraction = { homeScrollProgress },
-                    backdrop = drawerBackdropLayer.takeIf { supportsBlur && dynamicHomeScreen },
-                    origin = drawerBackdropOrigin,
+                    backdrop = contentLayer.takeIf { supportsBlur && dynamicHomeScreen },
+                    origin = contentOrigin,
                     palette = homePalette,
                 )
             }
@@ -400,12 +407,6 @@ fun MomeApp() {
                         .background(Color.Black),
                 )
             }
-            androidx.compose.ui.viewinterop.AndroidView(
-                factory = { providerRuntime.createWebView(it) },
-                modifier = Modifier.size(1.dp).alpha(0f),
-                update = {},
-            )
-            if (!showSplash) ProviderChallengeDialog(providerRuntime)
         } }
         ProviderDrawerPanel(
             visible = drawerOpen,
