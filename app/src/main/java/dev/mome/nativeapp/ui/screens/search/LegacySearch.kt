@@ -1360,7 +1360,7 @@ internal suspend fun resolveEpisode(
     ProviderFailover.markFailure(provider)
     for (backup in target.backupLinks.take(2)) {
         val direct = backup.directMedia
-        if (direct != null && direct.link.isNotBlank()) {
+        if (direct != null && direct.url.isNotBlank()) {
             return direct.copy(resumeKey = resumeKey, mediaTitle = target.title)
         }
         val extraStreams = try {
