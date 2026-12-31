@@ -829,7 +829,7 @@ internal fun WatchScreen(
                                             )
                                         }
                                     }
-                                    if (webAudioTracks.isNotEmpty() || media.url.contains("play4u.org", ignoreCase = true) ||
+                                    if (webAudioTracks.isNotEmpty() || media?.url.orEmpty().contains("play4u.org", ignoreCase = true) ||
                                         source.alternatives.any { it.effectiveLanguage().isNotBlank() }
                                     ) {
                                         Row(
