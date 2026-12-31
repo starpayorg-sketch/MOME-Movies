@@ -102,8 +102,12 @@ internal fun SynopsisPage(
         val toolbarHeight = statusHeight + 52.dp
         val titleHeight = (artHeight - 20.dp).coerceAtLeast(toolbarHeight + 54.dp)
         val titleHeightPx = with(density) { titleHeight.toPx() }
-        val showCollapsedTitle = listState.firstVisibleItemIndex > 0 ||
-            listState.firstVisibleItemScrollOffset > (titleHeightPx * 0.65f)
+        val showCollapsedTitle by remember(listState, titleHeightPx) {
+            derivedStateOf {
+                listState.firstVisibleItemIndex > 0 ||
+                    listState.firstVisibleItemScrollOffset > (titleHeightPx * 0.65f)
+            }
+        }
         val scrollProgress: () -> Float = {
             if (listState.firstVisibleItemIndex > 0) 1f
             else (listState.firstVisibleItemScrollOffset / titleHeightPx.coerceAtLeast(1f)).coerceIn(0f, 1f)
@@ -210,11 +214,12 @@ private fun SynopsisArtwork(
             val request = remember(image, context) {
                 ImageRequest.Builder(context)
                     .data(image)
-                    .crossfade(280)
+                    .size(1080, 1280)
+                    .crossfade(180)
                     .build()
             }
             val heroModifier = if (Build.VERSION.SDK_INT >= 33) {
-                Modifier.matchParentSize().progressiveVerticalBlur(maxRadiusDp = 36f, growDown = true, ramp = 0.50f)
+                Modifier.matchParentSize().progressiveVerticalBlur(maxRadiusDp = 22f, growDown = true, startFrac = 0.48f, ramp = 0.48f)
             } else {
                 Modifier.matchParentSize()
             }
@@ -228,7 +233,7 @@ private fun SynopsisArtwork(
             if (Build.VERSION.SDK_INT in Build.VERSION_CODES.S until 33) {
                 Box(
                     Modifier.matchParentSize().graphicsLayer { compositingStrategy = CompositingStrategy.Offscreen }.drawWithCache {
-                        val mask = Brush.verticalGradient(*smoothstepColorStops(Color.Black, 0.50f, 0.88f, 1f, steps = 9))
+                        val mask = Brush.verticalGradient(*smoothstepColorStops(Color.Black, 0.48f, 0.88f, 1f, steps = 9))
                         onDrawWithContent {
                             drawContent()
                             drawRect(mask, blendMode = BlendMode.DstIn)
@@ -238,7 +243,7 @@ private fun SynopsisArtwork(
                     AsyncImage(
                         request,
                         null,
-                        Modifier.matchParentSize().blur(42.dp, BlurredEdgeTreatment.Rectangle),
+                        Modifier.matchParentSize().blur(24.dp, BlurredEdgeTreatment.Rectangle),
                         contentScale = ContentScale.Crop,
                     )
                 }
@@ -249,7 +254,7 @@ private fun SynopsisArtwork(
         Box(
             Modifier.matchParentSize().background(
                 Brush.verticalGradient(
-                    *smoothstepColorStops(palette.wash, startFrac = 0.40f, fullFrac = 0.98f, peakAlpha = 1f, steps = 12),
+                    *smoothstepColorStops(palette.wash, startFrac = 0.48f, fullFrac = 0.98f, peakAlpha = 1f, steps = 12),
                 ),
             ),
         )
@@ -538,7 +543,7 @@ internal fun SynopsisAbout(description: String, palette: SynopsisPalette) {
                 Modifier
                     .padding(vertical = 4.dp)
                     .clickable { expanded = !expanded },
-                color = palette.accent,
+                color = MomeButtonTint,
                 style = MaterialTheme.typography.labelLarge,
             )
         }

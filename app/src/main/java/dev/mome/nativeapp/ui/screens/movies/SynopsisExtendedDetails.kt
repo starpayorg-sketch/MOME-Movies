@@ -602,7 +602,7 @@ private fun StatChipsRow(
                 MomeIcon(
                     name = chip.icon,
                     size = 13.dp,
-                    color = chip.iconColor ?: palette.accent,
+                    color = chip.iconColor ?: MomeButtonTint,
                 )
                 Text(chip.text, color = Color.White, style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.SemiBold)
                 Text(chip.label, color = MomeMuted, style = MaterialTheme.typography.labelSmall)
@@ -633,11 +633,11 @@ private fun TrailerPillButton(
         Icon(
             painter = painterResource(R.drawable.flow_play),
             contentDescription = null,
-            tint = palette.accent,
+            tint = MomeButtonTint,
             modifier = Modifier.size(15.dp),
         )
         Spacer(Modifier.width(8.dp))
-        Text("Watch trailer", color = palette.accent, style = MaterialTheme.typography.labelLarge)
+        Text("Watch trailer", color = MomeButtonTint, style = MaterialTheme.typography.labelLarge)
     }
 }
 
@@ -775,7 +775,7 @@ private fun ExternalBadgesRow(
                         .padding(horizontal = 10.dp, vertical = 5.dp),
                     contentAlignment = Alignment.Center,
                 ) {
-                    Text(name, color = palette.accent, style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.SemiBold)
+                    Text(name, color = MomeButtonTint, style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.SemiBold)
                 }
             }
         }
@@ -832,7 +832,7 @@ internal fun WikipediaArticleCard(
         )
         Text(
             if (expanded) "Show less" else "Read full article",
-            color = palette.accent,
+            color = MomeButtonTint,
             style = MaterialTheme.typography.labelLarge,
             modifier = Modifier
                 .padding(top = 6.dp)

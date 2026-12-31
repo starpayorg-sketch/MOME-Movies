@@ -9,6 +9,7 @@ import androidx.compose.animation.animateColorAsState
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
@@ -19,6 +20,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.draw.drawWithCache
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.BlendMode
@@ -26,18 +28,22 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.CompositingStrategy
 import androidx.compose.ui.graphics.RenderEffect
+import androidx.compose.ui.graphics.TransformOrigin
 import androidx.compose.ui.graphics.asComposeRenderEffect
+import androidx.compose.ui.graphics.drawscope.scale
 import androidx.compose.ui.graphics.drawscope.translate
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.layer.GraphicsLayer
 import androidx.compose.ui.graphics.layer.drawLayer
 import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.graphics.toArgb
+import androidx.compose.ui.layout.layout
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.layout.positionInRoot
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.unit.Constraints
 import androidx.compose.ui.unit.IntSize
 import coil.imageLoader
 import coil.request.ImageRequest
@@ -255,6 +261,8 @@ internal fun SynopsisTopFade(
     }
 }
 
+private const val BackdropSampleDownscale = 3
+
 @RequiresApi(31)
 private fun buildBackdropSampleEffect(
     width: Int,
@@ -263,11 +271,14 @@ private fun buildBackdropSampleEffect(
     lens: Boolean,
     shaderCache: Any?,
 ): RenderEffect? = runCatching {
-    val radius = ((if (lens) 9f else 22f) * density).coerceAtLeast(1f)
+    val k = BackdropSampleDownscale.toFloat()
+    val sw = ((width + BackdropSampleDownscale - 1) / BackdropSampleDownscale).coerceAtLeast(1)
+    val sh = ((height + BackdropSampleDownscale - 1) / BackdropSampleDownscale).coerceAtLeast(1)
+    val radius = ((if (lens) 9f else 22f) * density / k).coerceAtLeast(1f)
     val blur = momeBlurEffect(radius)
-    if (lens && Build.VERSION.SDK_INT >= 33 && shaderCache != null && width > 0 && height > 0) {
-        setMomeAgslUniform(shaderCache, "extent", width.toFloat(), height.toFloat())
-        setMomeAgslUniform(shaderCache, "strength", 3.2f * density)
+    if (lens && Build.VERSION.SDK_INT >= 33 && shaderCache != null && sw > 1 && sh > 1) {
+        setMomeAgslUniform(shaderCache, "extent", sw.toFloat(), sh.toFloat())
+        setMomeAgslUniform(shaderCache, "strength", (3.2f * density) / k)
         val refract = momeAgslEffect(shaderCache, "content")
         return@runCatching momeChainEffect(refract, blur).asComposeRenderEffect()
     }
@@ -284,18 +295,47 @@ internal fun BackdropSample(layer: GraphicsLayer, origin: Offset, modifier: Modi
     var bounds by remember { mutableStateOf(IntSize.Zero) }
     val density = LocalDensity.current.density
     val effect = remember(bounds, density, lens) {
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) null
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S || bounds.width <= 0 || bounds.height <= 0) null
         else buildBackdropSampleEffect(bounds.width, bounds.height, density, lens, sharedSynopsisLensShader)
     }
-    Canvas(
+    Box(
         modifier
-            .onGloballyPositioned { position = it.positionInRoot() }
-            .onSizeChanged { bounds = it }
-            .graphicsLayer { renderEffect = effect },
+            .clipToBounds()
+            .onGloballyPositioned { coords ->
+                val p = coords.positionInRoot()
+                if (abs(p.x - position.x) >= 0.5f || abs(p.y - position.y) >= 0.5f) {
+                    position = p
+                }
+            }
+            .onSizeChanged { bounds = it },
     ) {
-        if (layer.size.width > 0 && layer.size.height > 0) {
-            val offset = position - origin
-            translate(-offset.x, -offset.y) { drawLayer(layer) }
+        Canvas(
+            Modifier
+                .fillMaxSize()
+                .layout { measurable, constraints ->
+                    val w = if (constraints.hasBoundedWidth) constraints.maxWidth else constraints.minWidth
+                    val h = if (constraints.hasBoundedHeight) constraints.maxHeight else constraints.minHeight
+                    val sw = ((w + BackdropSampleDownscale - 1) / BackdropSampleDownscale).coerceAtLeast(1)
+                    val sh = ((h + BackdropSampleDownscale - 1) / BackdropSampleDownscale).coerceAtLeast(1)
+                    val small = measurable.measure(Constraints.fixed(sw, sh))
+                    layout(w, h) {
+                        small.placeWithLayer(0, 0) {
+                            scaleX = BackdropSampleDownscale.toFloat()
+                            scaleY = BackdropSampleDownscale.toFloat()
+                            transformOrigin = TransformOrigin(0f, 0f)
+                            clip = true
+                        }
+                    }
+                }
+                .graphicsLayer { renderEffect = effect },
+        ) {
+            if (layer.size.width > 0 && layer.size.height > 0) {
+                val invScale = 1f / BackdropSampleDownscale.toFloat()
+                val offset = position - origin
+                scale(invScale, invScale, pivot = Offset.Zero) {
+                    translate(-offset.x, -offset.y) { drawLayer(layer) }
+                }
+            }
         }
     }
 }

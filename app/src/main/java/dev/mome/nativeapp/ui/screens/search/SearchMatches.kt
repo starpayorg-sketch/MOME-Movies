@@ -254,7 +254,8 @@ internal fun PosterCard(title: String, image: String, modifier: Modifier = Modif
     val request = remember(image, context) {
         ImageRequest.Builder(context)
             .data(image)
-            .crossfade(220)
+            .size(420, 630)
+            .crossfade(140)
             .build()
     }
     Column(modifier.clip(MomeArtShape).pressAction(tiltDeg = 6.5f, lampStrength = 0.15f, onClick = open)) {

@@ -2,6 +2,7 @@ package dev.mome.nativeapp.ui.screens
 
 import android.media.MediaMetadataRetriever
 import android.net.Uri
+import android.widget.Toast
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
@@ -37,6 +38,7 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
 @Composable
@@ -45,8 +47,17 @@ internal fun NativeDownloadsScreen() {
     val repository = remember(context) { NativeDownloadRepository(context) }
     val downloads by remember(repository) { repository.observe() }.collectAsState(initial = remember(repository) { repository.list() })
     var playing by remember { mutableStateOf<NativeDownloadRecord?>(null) }
+    var inspectingArchive by remember { mutableStateOf<NativeDownloadRecord?>(null) }
+    var archiveSummary by remember { mutableStateOf<Pair<Int, Long>?>(null) }
+    var extractingArchive by remember { mutableStateOf(false) }
     var missingVideo by rememberSaveable { mutableStateOf(false) }
     var showLocal by rememberSaveable { mutableStateOf(false) }
+    val archiveScope = rememberCoroutineScope()
+    LaunchedEffect(inspectingArchive?.id) {
+        val target = inspectingArchive ?: return@LaunchedEffect
+        archiveSummary = null
+        archiveSummary = repository.inspectZipVideos(target.localPath)
+    }
     BackHandler(showLocal) { showLocal = false }
     Column(Modifier.fillMaxSize().statusBarsPadding()) {
         if (showLocal) {
@@ -75,7 +86,12 @@ internal fun NativeDownloadsScreen() {
                         }
                         items(records, key = { it.id }) { record ->
                             DownloadCard(record, repository) {
-                                if (File(record.localPath).isFile) playing = record else missingVideo = true
+                                val file = File(record.localPath)
+                                when {
+                                    !file.isFile -> missingVideo = true
+                                    file.extension.equals("zip", true) -> inspectingArchive = record
+                                    else -> playing = record
+                                }
                             }
                         }
                     }
@@ -86,6 +102,64 @@ internal fun NativeDownloadsScreen() {
     playing?.let { record ->
         val source = Source(record.displayTitle, Uri.fromFile(File(record.localPath)).toString())
         NativePlayerDialog(source, onClose = { playing = null }, art = record.artwork)
+    }
+    inspectingArchive?.let { zipRecord ->
+        val summary = archiveSummary
+        val mbText = summary?.let { (_, bytes) ->
+            if (bytes > 0L) " · ${"%.1f MB".format(bytes / 1_000_000.0)}" else ""
+        }.orEmpty()
+        MomeAlert(
+            onDismissRequest = { if (!extractingArchive) inspectingArchive = null },
+            title = { Text("Season Pack (.zip)") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(zipRecord.displayTitle, style = MaterialTheme.typography.titleSmall)
+                    Text(
+                        when {
+                            extractingArchive -> "Extracting episodes into Downloads…"
+                            summary == null -> "Scanning archive contents…"
+                            summary.first == 0 -> "Archive contains no direct video files (.mp4/.mkv)."
+                            else -> "${summary.first} playable video${if (summary.first == 1) "" else "s"} ready$mbText"
+                        },
+                        color = MomeMuted,
+                    )
+                }
+            },
+            confirmButton = {
+                val canExtract = !extractingArchive && (summary?.first ?: 0) > 0
+                TextButton(
+                    enabled = canExtract,
+                    onClick = {
+                        extractingArchive = true
+                        archiveScope.launch {
+                            runCatching { repository.extractZipArchive(zipRecord) }
+                                .onSuccess { created ->
+                                    Toast.makeText(
+                                        context,
+                                        "Extracted ${created.size} video${if (created.size == 1) "" else "s"} to Downloads",
+                                        Toast.LENGTH_SHORT,
+                                    ).show()
+                                    inspectingArchive = null
+                                }
+                                .onFailure { err ->
+                                    Toast.makeText(
+                                        context,
+                                        err.localizedMessage ?: "Failed to extract archive",
+                                        Toast.LENGTH_SHORT,
+                                    ).show()
+                                }
+                            extractingArchive = false
+                        }
+                    },
+                ) { Text(if (extractingArchive) "Extracting…" else "Extract Episodes") }
+            },
+            dismissButton = {
+                TextButton(
+                    enabled = !extractingArchive,
+                    onClick = { inspectingArchive = null },
+                ) { Text("Close") }
+            },
+        )
     }
     if (missingVideo) {
         MomeAlert(
@@ -133,7 +207,14 @@ private fun DownloadCard(record: NativeDownloadRecord, repository: NativeDownloa
                     overflow = TextOverflow.Ellipsis,
                 )
                 when (record.status) {
-                    NativeDownloadStatus.COMPLETED -> DownloadAction(R.drawable.flow_play, "Play", play)
+                    NativeDownloadStatus.COMPLETED -> {
+                        val isZip = record.localPath.endsWith(".zip", true)
+                        DownloadAction(
+                            if (isZip) R.drawable.ic_download else R.drawable.flow_play,
+                            if (isZip) "Inspect & extract archive" else "Play",
+                            play,
+                        )
+                    }
                     NativeDownloadStatus.QUEUED, NativeDownloadStatus.DOWNLOADING ->
                         DownloadAction(R.drawable.flow_pause, "Pause") { repository.pause(record.id) }
                     NativeDownloadStatus.PAUSED ->
@@ -240,7 +321,9 @@ private suspend fun lookupDownloadPoster(label: String): String? = coroutineScop
 }
 
 private suspend fun downloadVideoFrame(path: String) = withContext(Dispatchers.IO) {
-    if (!File(path).isFile) return@withContext null
+    if (!File(path).isFile || path.endsWith(".zip", true) || path.endsWith(".rar", true) || path.endsWith(".7z", true)) {
+        return@withContext null
+    }
     runCatching {
         val retriever = MediaMetadataRetriever()
         try {

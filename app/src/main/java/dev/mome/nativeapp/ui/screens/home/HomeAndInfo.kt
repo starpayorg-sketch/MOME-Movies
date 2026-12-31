@@ -174,13 +174,11 @@ import dev.mome.nativeapp.ProviderContentRef
                 "See all",
                 Modifier
                     .clip(androidx.compose.foundation.shape.CircleShape)
-                    .background(
-                        if (dynamicBg && palette != null) palette.accent.copy(alpha = 0.12f) else MomeRaised.copy(alpha = 0.7f),
-                    )
-                    .chromeHairline(-1f)
+                    .background(MomeButtonChipFill)
+                    .chromeHairline(-1f, color = MomeButtonChipBorder)
                     .pressAction(tiltDeg = 4f, onClick = { onCollection(title) })
                     .padding(horizontal = 12.dp, vertical = 5.dp),
-                color = if (dynamicBg && palette != null) palette.accent else MomeMuted,
+                color = MomeButtonTint,
                 style = MaterialTheme.typography.labelLarge,
             )
         }

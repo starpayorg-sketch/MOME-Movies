@@ -7,6 +7,7 @@ import android.graphics.Paint
 import android.graphics.RadialGradient
 import android.graphics.Shader
 import android.os.Build
+import android.util.LruCache
 import androidx.annotation.RequiresApi
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.foundation.layout.Box
@@ -253,9 +254,9 @@ private val sharedVariableBlurVertShader: Any? by lazy {
     if (Build.VERSION.SDK_INT >= 33) createMomeAgsl(VARIABLE_BLUR_AGSL) else null
 }
 
-private const val TapsPerSide = 8
+private const val TapsPerSide = 5
 
-private fun tapWeight(i: Int): Float = exp(-0.065f * i * i)
+private fun tapWeight(i: Int): Float = exp(-0.145f * i * i)
 
 private fun variableTapLoop(): String {
     val sb = StringBuilder()
@@ -275,6 +276,7 @@ uniform float2 dir;
 uniform float2 size;
 uniform float maxRadius;
 uniform float growDown;
+uniform float startFrac;
 uniform float ramp;
 
 float inside(float2 q, float2 edge) {
@@ -284,10 +286,11 @@ float inside(float2 q, float2 edge) {
 
 half4 main(float2 p) {
     float u = growDown > 0.5 ? (p.y / max(size.y, 1.0)) : (1.0 - p.y / max(size.y, 1.0));
-    float t = clamp(u / max(ramp, 0.01), 0.0, 1.0);
+    float s = clamp(startFrac, 0.0, 0.92);
+    float t = clamp((u - s) / max(ramp, 0.01), 0.0, 1.0);
     float radius = maxRadius * t * t;
     if (radius < 0.35) return content.eval(p);
-    float stepPx = max(radius * 0.28, 0.4);
+    float stepPx = max(radius * 0.34, 0.5);
     float2 stepVec = dir * stepPx;
     float2 edge = float2(1.0) / max(stepVec, float2(1.0));
     float4 sum = float4(content.eval(p));
@@ -298,17 +301,33 @@ half4 main(float2 p) {
 }
 """
 
+private val cachedProgressiveBlurs = LruCache<String, RenderEffect>(24)
+
 @RequiresApi(33)
-internal fun buildProgressiveBlurEffect(width: Float, height: Float, maxRadius: Float, growDown: Boolean, ramp: Float): RenderEffect? = runCatching {
+internal fun buildProgressiveBlurEffect(
+    width: Float,
+    height: Float,
+    maxRadius: Float,
+    growDown: Boolean,
+    ramp: Float,
+    startFrac: Float = 0f,
+): RenderEffect? = runCatching {
     if (width < 2f || height < 2f || maxRadius < 0.5f) return@runCatching null
+    val clampedRadius = maxRadius.coerceAtMost(40f)
+    val clampedStart = startFrac.coerceIn(0f, 0.92f)
+    val clampedRamp = ramp.coerceIn(0.05f, 1f)
+    val qw = ((width / 8f).roundToInt() * 8).coerceAtLeast(8)
+    val qh = ((height / 8f).roundToInt() * 8).coerceAtLeast(8)
+    val cacheKey = "$qw:$qh:${clampedRadius.roundToInt()}:${if (growDown) 1 else 0}:${(clampedStart * 100f).roundToInt()}:${(clampedRamp * 100f).roundToInt()}"
+    cachedProgressiveBlurs.get(cacheKey)?.let { return@runCatching it }
+
     val shaderH = sharedVariableBlurHorizShader ?: return@runCatching null
     val shaderV = sharedVariableBlurVertShader ?: return@runCatching null
-    val clampedRadius = maxRadius.coerceAtMost(48f)
     val grow = if (growDown) 1f else 0f
-    val clampedRamp = ramp.coerceIn(0.05f, 1f)
     setMomeAgslUniform(shaderH, "size", width, height)
     setMomeAgslUniform(shaderH, "maxRadius", clampedRadius)
     setMomeAgslUniform(shaderH, "growDown", grow)
+    setMomeAgslUniform(shaderH, "startFrac", clampedStart)
     setMomeAgslUniform(shaderH, "ramp", clampedRamp)
     setMomeAgslUniform(shaderH, "dir", 1f, 0f)
     val horiz = momeAgslEffect(shaderH, "content")
@@ -316,24 +335,26 @@ internal fun buildProgressiveBlurEffect(width: Float, height: Float, maxRadius: 
     setMomeAgslUniform(shaderV, "size", width, height)
     setMomeAgslUniform(shaderV, "maxRadius", clampedRadius)
     setMomeAgslUniform(shaderV, "growDown", grow)
+    setMomeAgslUniform(shaderV, "startFrac", clampedStart)
     setMomeAgslUniform(shaderV, "ramp", clampedRamp)
     setMomeAgslUniform(shaderV, "dir", 0f, 1f)
     val vert = momeAgslEffect(shaderV, "content")
-    momeChainEffect(vert, horiz).asComposeRenderEffect()
+    momeChainEffect(vert, horiz).asComposeRenderEffect().also { cachedProgressiveBlurs.put(cacheKey, it) }
 }.getOrNull()
 
 /**
- * Applies a Mochy-style quadratic progressive blur growing smoothly over [ramp] (0..1)
- * on API 33+ without needing multiple pre-blurred masks.
+ * Applies a Mochy-style quadratic progressive blur starting at [startFrac] (leaving [0..startFrac]
+ * razor sharp) and growing smoothly over [ramp] (0..1) on API 33+.
  */
 internal fun Modifier.progressiveVerticalBlur(
     maxRadiusDp: Float,
     growDown: Boolean = true,
     ramp: Float = 0.85f,
+    startFrac: Float = 0f,
 ): Modifier = if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) this else this.graphicsLayer {
     val maxPx = (maxRadiusDp * density).coerceAtLeast(0f)
     val q = (maxPx / 2f).roundToInt() * 2f
-    renderEffect = if (q >= 1f) buildProgressiveBlurEffect(size.width, size.height, q, growDown, ramp) else null
+    renderEffect = if (q >= 1f) buildProgressiveBlurEffect(size.width, size.height, q, growDown, ramp, startFrac) else null
 }
 
 // ---------------------------------------------------------------------------

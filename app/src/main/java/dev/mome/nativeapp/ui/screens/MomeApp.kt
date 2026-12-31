@@ -262,7 +262,10 @@ fun MomeApp() {
             rememberSynopsisPalette(effectiveArtwork, MaterialTheme.colorScheme.background)
         } else null
 
-        val recordScaffold = if (supportsBlur && dynamicHomeScreen) Modifier
+        val showBottomBar = selected == null && selectedProviderContent == null && !searchKeyboardVisible
+        val showHomeHeader = tab == Tab.Home && selected == null && selectedProviderContent == null &&
+            selectedGenre == null && collection == null
+        val recordScaffold = if (supportsBlur && dynamicHomeScreen && drawerOpen) Modifier
             .onGloballyPositioned { drawerBackdropOrigin = it.positionInRoot() }
             .drawWithContent {
                 drawerBackdropLayer.record { this@drawWithContent.drawContent() }
@@ -276,7 +279,7 @@ fun MomeApp() {
             contentWindowInsets = WindowInsets(0, 0, 0, 0),
             bottomBar = {
                 AnimatedVisibility(
-                    visible = selected == null && selectedProviderContent == null && !searchKeyboardVisible,
+                    visible = showBottomBar,
                     enter = slideInVertically(tween(260, easing = MomeMotion.FastOutCubic)) { it / 2 } +
                         fadeIn(tween(220)),
                     exit = slideOutVertically(tween(180, easing = MomeMotion.FastOutCubic)) { it / 2 } +
@@ -309,7 +312,7 @@ fun MomeApp() {
                 }
             },
         ) { padding ->
-            val recordContent = if (supportsBlur && dynamicHomeScreen) Modifier
+            val recordContent = if (supportsBlur && dynamicHomeScreen && (showBottomBar || showHomeHeader)) Modifier
                 .onGloballyPositioned { contentOrigin = it.positionInRoot() }
                 .drawWithContent {
                     contentLayer.record { this@drawWithContent.drawContent() }

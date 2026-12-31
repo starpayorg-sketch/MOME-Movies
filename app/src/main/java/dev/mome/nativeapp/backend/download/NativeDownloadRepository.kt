@@ -20,6 +20,7 @@ import java.net.HttpURLConnection
 import java.net.URL
 import java.util.UUID
 import java.util.concurrent.TimeUnit
+import java.util.zip.ZipFile
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.currentCoroutineContext
@@ -104,7 +105,7 @@ internal class NativeDownloadRepository(context: Context) {
             "Downloads need a direct HTTP(S) stream or torrent link."
         }
         val extension = when (kind) {
-            NativeDownloadKind.HTTP -> extensionFor(originalUrl)
+            NativeDownloadKind.HTTP -> extensionFor(originalUrl, title)
             NativeDownloadKind.HLS, NativeDownloadKind.TORRENT -> "mp4"
         }
         val record = synchronized(lock) {
@@ -157,6 +158,87 @@ internal class NativeDownloadRepository(context: Context) {
         update(record.copy(status = NativeDownloadStatus.QUEUED, error = "", workId = ""))
         enqueueWork(id)
         return true
+    }
+
+    suspend fun inspectZipVideos(path: String): Pair<Int, Long> = withContext(Dispatchers.IO) {
+        val file = File(path)
+        if (!file.isFile) return@withContext 0 to 0L
+        runCatching {
+            ZipFile(file).use { zip ->
+                var count = 0
+                var bytes = 0L
+                val entries = zip.entries()
+                while (entries.hasMoreElements()) {
+                    val entry = entries.nextElement()
+                    if (entry.isDirectory || entry.name.startsWith("__MACOSX")) continue
+                    val ext = entry.name.substringAfterLast('.', "").lowercase()
+                    if (ext in VIDEO_ARCHIVE_EXTENSIONS) {
+                        count++
+                        if (entry.size > 0L) bytes += entry.size
+                    }
+                }
+                count to bytes
+            }
+        }.getOrDefault(0 to 0L)
+    }
+
+    suspend fun extractZipArchive(record: NativeDownloadRecord): List<NativeDownloadRecord> = withContext(Dispatchers.IO) {
+        val zipFile = File(record.localPath)
+        require(zipFile.isFile) { "Archive file not found." }
+        val baseDir = appContext.getExternalFilesDir(Environment.DIRECTORY_MOVIES) ?: File(appContext.filesDir, "downloads")
+        val extractRoot = File(baseDir, "Extracted_${zipFile.nameWithoutExtension.take(40)}").apply { mkdirs() }
+        val extractPrefix = extractRoot.canonicalPath + File.separator
+        val extractedRecords = ArrayList<NativeDownloadRecord>()
+
+        ZipFile(zipFile).use { zip ->
+            val videoEntries = zip.entries().asSequence()
+                .filter { !it.isDirectory && !it.name.startsWith("__MACOSX") }
+                .filter { it.name.substringAfterLast('.', "").lowercase() in VIDEO_ARCHIVE_EXTENSIONS }
+                .sortedBy { it.name.lowercase() }
+                .toList()
+
+            videoEntries.forEachIndexed { idx, entry ->
+                currentCoroutineContext().ensureActive()
+                val rawName = entry.name.substringAfterLast('/').ifBlank { "episode_${idx + 1}.mp4" }
+                val safeName = rawName.replace(Regex("[^A-Za-z0-9._ -]"), "_")
+                val outFile = File(extractRoot, safeName)
+                require(outFile.canonicalPath.startsWith(extractPrefix)) { "Invalid archive entry path." }
+                zip.getInputStream(entry).use { input ->
+                    FileOutputStream(outFile).buffered().use { output ->
+                        input.copyTo(output, bufferSize = 128 * 1024)
+                    }
+                }
+                val fileSize = outFile.length()
+                val cleanItemTitle = outFile.nameWithoutExtension
+                    .replace(Regex("""[._]+"""), " ")
+                    .replace(Regex("""\s+"""), " ")
+                    .trim()
+                    .ifBlank { "${record.title} · Episode ${idx + 1}" }
+                val entryUri = Uri.fromFile(outFile).toString()
+                extractedRecords.add(
+                    NativeDownloadRecord(
+                        id = UUID.randomUUID().toString(),
+                        title = "${record.title.substringBefore(" · ").trim()} · $cleanItemTitle",
+                        url = entryUri,
+                        headers = emptyMap(),
+                        localPath = outFile.absolutePath,
+                        kind = NativeDownloadKind.HTTP,
+                        status = NativeDownloadStatus.COMPLETED,
+                        createdAt = System.currentTimeMillis() + idx,
+                        downloadedBytes = fileSize,
+                        totalBytes = fileSize,
+                        artwork = record.artwork,
+                    ),
+                )
+            }
+        }
+        if (extractedRecords.isNotEmpty()) {
+            synchronized(lock) {
+                val existing = readRecords().filterNot { old -> extractedRecords.any { it.localPath == old.localPath } }
+                saveRecords(existing + extractedRecords)
+            }
+        }
+        extractedRecords
     }
 
     fun cancel(id: String): Boolean = changeStatus(id, NativeDownloadStatus.CANCELED, "Download canceled")
@@ -224,6 +306,16 @@ internal class NativeDownloadRepository(context: Context) {
             }
             val status = connection.responseCode
             require(status in 200..299) { "Download request failed with HTTP $status." }
+            val contentType = connection.contentType.orEmpty().lowercase()
+            val contentDisp = connection.getHeaderField("Content-Disposition").orEmpty().lowercase()
+            val resolvedFinalFile = if (
+                finalFile.extension.equals("mp4", true) &&
+                (contentType.contains("zip") || contentDisp.contains(".zip"))
+            ) {
+                File(finalFile.parentFile, "${finalFile.nameWithoutExtension}.zip")
+            } else {
+                finalFile
+            }
             val validator = connection.getHeaderField("ETag")?.takeIf { it.isNotBlank() }
                 ?: connection.getHeaderField("Last-Modified").orEmpty()
             val append = offset > 0 && status == HttpURLConnection.HTTP_PARTIAL
@@ -270,10 +362,10 @@ internal class NativeDownloadRepository(context: Context) {
                 totalBytes = if (total > 0L) total else offset,
             )
             update(current)
-            check(partial.renameTo(finalFile) || copyIntoFinal(partial, finalFile)) {
+            check(partial.renameTo(resolvedFinalFile) || copyIntoFinal(partial, resolvedFinalFile)) {
                 "Could not save the completed download."
             }
-            current.copy(localPath = finalFile.absolutePath)
+            current.copy(localPath = resolvedFinalFile.absolutePath)
         } finally {
             connection.disconnect()
         }
@@ -326,9 +418,15 @@ internal class NativeDownloadRepository(context: Context) {
         return File(directory, "${safe}_${System.currentTimeMillis()}.$extension")
     }
 
-    private fun extensionFor(address: String): String {
-        val extension = URL(address).path.substringAfterLast('/', "").substringAfterLast('.', "mp4")
-        return extension.takeIf { it.matches(Regex("[A-Za-z0-9]{1,8}")) }?.lowercase() ?: "mp4"
+    private fun extensionFor(address: String, titleHint: String = ""): String {
+        val extension = runCatching { URL(address).path.substringAfterLast('/', "").substringAfterLast('.', "") }
+            .getOrDefault("")
+        val cleanExt = extension.takeIf { it.matches(Regex("[A-Za-z0-9]{1,8}")) }?.lowercase()
+        return when {
+            cleanExt != null -> cleanExt
+            titleHint.contains("zip", true) || titleHint.contains("pack", true) || titleHint.contains("batch", true) -> "zip"
+            else -> "mp4"
+        }
     }
 
     private fun partialPath(path: String) = "$path.partial"
@@ -429,6 +527,7 @@ internal class NativeDownloadRepository(context: Context) {
         const val READ_TIMEOUT_MS = 45_000
         const val CHECKPOINT_BYTES = 512 * 1024L
         const val USER_AGENT = "Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Mobile Safari/537.36"
+        private val VIDEO_ARCHIVE_EXTENSIONS = setOf("mp4", "mkv", "webm", "avi", "mov", "m4v")
         private val ACTIVE_STATUSES = setOf(NativeDownloadStatus.QUEUED, NativeDownloadStatus.DOWNLOADING, NativeDownloadStatus.PAUSED)
         private fun workName(id: String) = "sadify-download-$id"
     }

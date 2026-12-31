@@ -67,6 +67,14 @@ internal val MomeRaised: Color
     get() = if (isMomeLightMode) Color(0xFFEAECEF) else Color(0xFF1E1F25)
 internal val MomeEdge: Color
     get() = if (isMomeLightMode) Color.Black.copy(alpha = .075f) else Color.White.copy(alpha = .065f)
+internal val MomeButtonTint: Color
+    get() = if (isMomeLightMode) Color(0xFF141519) else Color(0xFFF0EFEA)
+internal val MomeButtonActiveText: Color
+    get() = if (isMomeLightMode) Color.White else Color(0xFF121317)
+internal val MomeButtonChipFill: Color
+    get() = if (isMomeLightMode) Color.Black.copy(alpha = 0.08f) else Color.White.copy(alpha = 0.11f)
+internal val MomeButtonChipBorder: Color
+    get() = if (isMomeLightMode) Color.Black.copy(alpha = 0.14f) else Color.White.copy(alpha = 0.16f)
 internal val MomeCardShape = RoundedCornerShape(18.dp)
 internal val MomeArtShape = RoundedCornerShape(14.dp)
 private val Linotee = FontFamily(Font(R.font.linotee, FontWeight.Normal))

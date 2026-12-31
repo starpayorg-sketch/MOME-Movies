@@ -216,11 +216,16 @@ internal fun WatchScreen(
         remember(source.resumeKey, attempt) { mutableSetOf<Pair<String, Map<String, String>>>() }
     var prepared by
         remember(source, attempt) { mutableStateOf(if (source.isTorrent) null else source) }
+    var sniffRejectedKeys by remember { mutableStateOf(emptySet<Pair<String, Map<String, String>>>()) }
+    var sniffedStream by
+        remember(source.url, source.headers, attempt) { mutableStateOf<Source?>(null) }
+    val activeMedia = sniffedStream ?: prepared
     val currentIndex = choices.indexOfFirst { it.link == current?.link }
     val next = if (currentIndex >= 0) choices.getOrNull(currentIndex + 1) else null
     val previous = choices.getOrNull(currentIndex - 1)
     fun switchTo(other: Source, nextAlternatives: List<Source> = source.alternatives) {
         engine?.currentPosition?.takeIf { it > 0 }?.let { pendingSeek = it }
+        sniffedStream = null
         menu = null
         failure = ""
         exhausting = false
@@ -235,6 +240,14 @@ internal fun WatchScreen(
     }
     fun failed(message: String) {
         if (exhausting) return
+        if (sniffedStream != null) {
+            sniffRejectedKeys = sniffRejectedKeys + (source.url to source.headers)
+            sniffedStream = null
+            engine?.pause()
+            failure = ""
+            buffering = true
+            return
+        }
         if (!tried.add(source.url to source.headers)) return
         val fallback = source.alternatives.firstOrNull { (it.url to it.headers) !in tried }
         android.util.Log.i(
@@ -279,8 +292,8 @@ internal fun WatchScreen(
         }
     }
     val failLatest by rememberUpdatedState<(String) -> Unit> { message -> failed(message) }
-    LaunchedEffect(prepared?.url, prepared?.headers, buffering, exhausting, failure, attempt) {
-        val currentPrepared = prepared ?: return@LaunchedEffect
+    LaunchedEffect(activeMedia?.url, activeMedia?.headers, buffering, exhausting, failure, attempt) {
+        val currentPrepared = activeMedia ?: return@LaunchedEffect
         if (!currentPrepared.type.equals("embed", ignoreCase = true) || !buffering || exhausting || failure.isNotEmpty()) {
             return@LaunchedEffect
         }
@@ -454,8 +467,8 @@ internal fun WatchScreen(
     var transferId by androidx.compose.runtime.saveable.rememberSaveable(source.resumeKey) { mutableStateOf<String?>(null) }
     val downloads = remember(activity) { NativeDownloadRepository(activity) }
     val records by remember(downloads) { downloads.observe() }.collectAsState(initial = emptyList())
-    val downloadSources = remember(source) {
-        (listOf(source) + source.alternatives).distinctBy { it.originalUrl to it.headers }
+    val downloadSources = remember(source, sniffedStream) {
+        (listOfNotNull(sniffedStream) + source + source.alternatives).distinctBy { it.originalUrl to it.headers }
             .filter { !it.type.equals("embed", true) && Uri.parse(it.originalUrl).scheme in listOf("http", "https", "magnet") }
     }
     val transfer = records.firstOrNull { it.id == transferId } ?: records.firstOrNull { row ->
@@ -489,8 +502,7 @@ internal fun WatchScreen(
         val stageBorder = with(density) { normalStageHeight.toPx() }
         val dragHandleBorder = stageBorder + with(density) { 180.dp.toPx() }
         val rootWidth = constraints.maxWidth
-        val isEmbedSource = prepared?.type.equals("embed", ignoreCase = true) ||
-            source.type.equals("embed", ignoreCase = true)
+        val isEmbedSource = activeMedia?.type.equals("embed", ignoreCase = true)
         val touch = if (miniMode || fullscreen || pip || controlsLocked) Modifier else Modifier.followWatchDrag(motion,
             hit = { point ->
                 when {
@@ -537,7 +549,7 @@ internal fun WatchScreen(
                         modifier = videoContainerModifier,
                         contentAlignment = Alignment.Center,
                     ) {
-                        val media = prepared
+                        val media = activeMedia
                         val isEmbed = media?.type.equals("embed", ignoreCase = true)
                         val castState = LocalMomeCastState.current ?: rememberMomeCastState()
                         val watchSubtitle = remember(source.url, provider, current?.title, title) {
@@ -578,21 +590,32 @@ internal fun WatchScreen(
                         }
                     if (media != null && media.url.isNotBlank())
                         key(source.resumeKey, media.url, media.headers, attempt) {
-                            if (isEmbed) {
-                                DisposableEffect(Unit) {
-                                    engine = null
-                                    playing = true
-                                    onDispose { playing = false }
-                                }
-                                NativeEmbedPlayer(
-                                    url = media.url,
-                                    headers = media.headers,
-                                    modifier = Modifier.fillMaxSize(),
-                                    onLoadingChanged = { buffering = it },
-                                    onFullscreenToggle = { wantFull -> fullscreen = wantFull },
-                                    onError = { failed(it) },
-                                )
-                            } else {
+                        if (isEmbed) {
+                            DisposableEffect(media.url, media.headers) {
+                                engine = null
+                                playing = true
+                                onDispose { playing = false }
+                            }
+                            NativeEmbedPlayer(
+                                url = media.url,
+                                headers = media.headers,
+                                modifier = Modifier.fillMaxSize(),
+                                enableStreamSniff = (source.url to source.headers) !in sniffRejectedKeys,
+                                onLoadingChanged = { buffering = it },
+                                onFullscreenToggle = { wantFull -> fullscreen = wantFull },
+                                onStreamExtracted = { extracted ->
+                                    if ((source.url to source.headers) !in sniffRejectedKeys && sniffedStream == null) {
+                                        sniffedStream = extracted.copy(
+                                            resumeKey = source.resumeKey,
+                                            mediaTitle = source.mediaTitle,
+                                            originalUrl = extracted.url,
+                                        )
+                                        buffering = true
+                                    }
+                                },
+                                onError = { failed(it) },
+                            )
+                        } else {
                                 NativeStreamPlayer(
                                     url = media.url,
                                     headers = media.headers,
@@ -883,7 +906,7 @@ internal fun WatchScreen(
                         openQueue = { menu = WatchMenu.QUEUE },
                         onCast = { showCastSheet = true },
                         isCasting = outerCastState?.isConnected == true,
-                        onOpenSources = if (source.alternatives.size > 1) { { menu = WatchMenu.SOURCES } } else null,
+                        onOpenSources = if (source.alternatives.size > 1 || sniffedStream != null) { { menu = WatchMenu.SOURCES } } else null,
                     )
                     }
             }
@@ -891,11 +914,25 @@ internal fun WatchScreen(
         }
     }
     val palette = rememberSynopsisPalette(art, MaterialTheme.colorScheme.background)
+    val optionsSource = remember(source, sniffedStream) {
+        val upgraded = sniffedStream
+        if (upgraded == null) {
+            source
+        } else {
+            val nativeItem = upgraded.copy(label = "${source.label} (Native Stream)")
+            val webItem = source.copy(label = "${source.label} (Ad-Free Web UI)")
+            val others = source.alternatives.filterNot {
+                (it.url == source.url && it.headers == source.headers) ||
+                    (it.url == upgraded.url && it.headers == upgraded.headers)
+            }
+            upgraded.copy(alternatives = listOf(nativeItem, webItem) + others)
+        }
+    }
     menu?.let { page ->
         WatchOptions(
             page,
             engine,
-            source,
+            optionsSource,
             speed,
             resize,
             muted,
@@ -909,8 +946,15 @@ internal fun WatchScreen(
             open = { menu = it },
             close = { menu = null },
             sourceChoice = {
-                tried.clear()
-                switchTo(it)
+                if (sniffedStream != null && it.url == source.url && it.headers == source.headers) {
+                    sniffRejectedKeys = sniffRejectedKeys + (source.url to source.headers)
+                    sniffedStream = null
+                    menu = null
+                } else {
+                    tried.clear()
+                    sniffedStream = null
+                    switchTo(it)
+                }
             },
             setSpeed = {
                 speed = it
@@ -935,7 +979,7 @@ internal fun WatchScreen(
         )
     }
     if (showCastSheet) {
-        val activeSource = prepared ?: source
+        val activeSource = activeMedia ?: source
         val sheetSubtitle = remember(source.url, provider, current?.title, title) {
             when {
                 Uri.parse(source.url).scheme in setOf("file", "content") -> "Local File"

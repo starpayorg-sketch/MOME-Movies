@@ -118,9 +118,10 @@ internal fun DownloadSourceDialog(
     val downloadable = remember(choices) {
         choices.filter { !it.type.equals("embed", true) }
             .sortedBy { qualityTierOrder(extractQualityTier(it.label)) }
+            .distinctBy { extractQualityTier(it.label) to extractSizeFromLabel(it.label) }
     }
     val qualities = remember(downloadable) {
-        val tiers = downloadable.map { extractQualityTier(it.label) }.distinct()
+        val tiers = downloadable.mapNotNull { extractQualityTier(it.label).takeIf(String::isNotBlank) }.distinct()
         if (tiers.size > 1) listOf("All") + tiers else emptyList()
     }
     var selectedQuality by remember(qualities, initialQualityFilter) {
@@ -276,6 +277,7 @@ internal fun DownloadSourceDialog(
                     )
                     val sizeBadge = sizes[source.url] ?: extractSizeFromLabel(source.label)
                     val tierBadge = extractQualityTier(source.label)
+                    val cleanRowLabel = cleanDownloadDialogLabel(source.label, "Video File")
 
                     Row(
                         modifier = Modifier
@@ -310,7 +312,7 @@ internal fun DownloadSourceDialog(
                             tint = Color.White,
                             modifier = Modifier.size(19.dp),
                         )
-                        if (tierBadge != "Direct") {
+                        if (tierBadge.isNotBlank()) {
                             Box(
                                 modifier = Modifier
                                     .clip(RoundedCornerShape(5.dp))
@@ -326,7 +328,7 @@ internal fun DownloadSourceDialog(
                             }
                         }
                         Text(
-                            text = source.label,
+                            text = cleanRowLabel,
                             modifier = Modifier
                                 .weight(1f)
                                 .basicMarquee(iterations = Int.MAX_VALUE, initialDelayMillis = 1200),

@@ -5,6 +5,7 @@ import android.net.Uri
 import android.graphics.Bitmap
 import android.os.Handler
 import android.os.Looper
+import android.os.Message
 import android.view.PixelCopy
 import android.view.TextureView
 import android.view.LayoutInflater
@@ -24,11 +25,19 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.webkit.ScriptHandler
 import dev.mome.nativeapp.R
+import dev.mome.nativeapp.Source
 import androidx.compose.runtime.*
 import androidx.compose.ui.graphics.Color
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.withContext
 import kotlin.coroutines.resume
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
@@ -51,7 +60,10 @@ import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.DefaultRenderersFactory
 import androidx.media3.ui.AspectRatioFrameLayout
 import androidx.media3.ui.PlayerView
-import java.io.ByteArrayInputStream
+import java.util.Collections
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicReference
 
 /** Native stream playback with provider-supplied request headers. */
 @Composable
@@ -222,17 +234,31 @@ internal fun NativeEmbedPlayer(
     url: String,
     headers: Map<String, String> = emptyMap(),
     modifier: Modifier = Modifier,
+    enableStreamSniff: Boolean = true,
     onLoadingChanged: (Boolean) -> Unit = {},
     onFullscreenToggle: (Boolean) -> Unit = {},
+    onStreamExtracted: (Source) -> Unit = {},
     onError: (String) -> Unit = {},
 ) {
     val activity = LocalActivity.current as? ComponentActivity
     val latestLoading = rememberUpdatedState(onLoadingChanged)
     val latestFullscreen = rememberUpdatedState(onFullscreenToggle)
     val latestError = rememberUpdatedState(onError)
+    val latestExtracted = rememberUpdatedState(onStreamExtracted)
+    val latestSniffEnabled = rememberUpdatedState(enableStreamSniff)
     val normalizedHeaders = remember(headers) { headers.toMap() }
     val primaryHost = remember(url) { runCatching { Uri.parse(url).host.orEmpty().lowercase() }.getOrDefault("") }
     var webViewRef by remember { mutableStateOf<WebView?>(null) }
+    val activeEmbedUrlRef = remember { AtomicReference(url) }
+    val scriptHandlerRef = remember { AtomicReference<ScriptHandler?>(null) }
+    val sniffedForEmbed = remember { AtomicBoolean(false) }
+    val attemptedCandidates = remember { Collections.synchronizedSet(mutableSetOf<String>()) }
+    val probeCount = remember { AtomicInteger(0) }
+    val sniffScope = remember { CoroutineScope(SupervisorJob() + Dispatchers.IO) }
+
+    DisposableEffect(Unit) {
+        onDispose { sniffScope.cancel() }
+    }
 
     DisposableEffect(activity, webViewRef) {
         val wv = webViewRef
@@ -275,15 +301,21 @@ internal fun NativeEmbedPlayer(
                     loadWithOverviewMode = true
                     cacheMode = WebSettings.LOAD_DEFAULT
                     mixedContentMode = WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
-                    setSupportMultipleWindows(false)
-                    javaScriptCanOpenWindowsAutomatically = false
                     userAgentString =
                         "Mozilla/5.0 (Linux; Android 13; Mobile) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36"
                 }
+                scriptHandlerRef.getAndSet(EmbedAdShield.attach(this))?.remove()
                 webChromeClient = object : WebChromeClient() {
                     override fun onProgressChanged(view: WebView?, newProgress: Int) {
                         if (newProgress >= 45) latestLoading.value(false)
                     }
+
+                    override fun onCreateWindow(
+                        view: WebView?,
+                        isDialog: Boolean,
+                        isUserGesture: Boolean,
+                        resultMsg: Message?,
+                    ): Boolean = false
 
                     override fun getDefaultVideoPoster(): Bitmap =
                         Bitmap.createBitmap(1, 1, Bitmap.Config.ARGB_8888)
@@ -319,10 +351,35 @@ internal fun NativeEmbedPlayer(
                 }
                 webViewClient = object : WebViewClient() {
                     override fun shouldInterceptRequest(view: WebView?, request: WebResourceRequest?): WebResourceResponse? {
-                        if (request != null && !request.isForMainFrame) {
-                            val host = request.url?.host.orEmpty().lowercase()
-                            if (isEmbedAdOrTrackerHost(host)) {
-                                return WebResourceResponse("text/plain", "utf-8", 200, "OK", emptyMap(), ByteArrayInputStream(ByteArray(0)))
+                        if (request != null) {
+                            val currentEmbed = activeEmbedUrlRef.get()
+                            val activeHost = runCatching { Uri.parse(currentEmbed).host.orEmpty().lowercase() }
+                                .getOrDefault(primaryHost)
+                            val verdict = EmbedAdShield.classifyRequest(request, activeHost)
+                            if (verdict != EmbedRequestVerdict.ALLOW) {
+                                return EmbedAdShield.blockedResponse(verdict)
+                            }
+                            if (latestSniffEnabled.value && !sniffedForEmbed.get()) {
+                                val candidate = EmbedAdShield.extractMediaCandidate(request, currentEmbed)
+                                if (candidate != null &&
+                                    attemptedCandidates.add(candidate.url) &&
+                                    probeCount.incrementAndGet() <= 8
+                                ) {
+                                    sniffScope.launch {
+                                        val verified = EmbedAdShield.verifyPlayableStream(candidate)
+                                        if (verified != null &&
+                                            latestSniffEnabled.value &&
+                                            activeEmbedUrlRef.get() == currentEmbed &&
+                                            sniffedForEmbed.compareAndSet(false, true)
+                                        ) {
+                                            withContext(Dispatchers.Main) {
+                                                if (activeEmbedUrlRef.get() == currentEmbed && latestSniffEnabled.value) {
+                                                    latestExtracted.value(verified)
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
                             }
                         }
                         return super.shouldInterceptRequest(view, request)
@@ -330,14 +387,17 @@ internal fun NativeEmbedPlayer(
 
                     override fun shouldOverrideUrlLoading(view: WebView?, request: WebResourceRequest?): Boolean {
                         val target = request?.url ?: return false
-                        if (request.isForMainFrame.not()) return false
                         val scheme = target.scheme.orEmpty().lowercase()
                         if (scheme !in setOf("http", "https")) return true
+                        val activeHost = runCatching { Uri.parse(activeEmbedUrlRef.get()).host.orEmpty().lowercase() }
+                            .getOrDefault(primaryHost)
+                        if (EmbedAdShield.isBlockedUrl(target.toString(), activeHost)) return true
+                        if (!request.isForMainFrame) return false
                         val host = target.host.orEmpty().lowercase()
-                        val allowed = primaryHost.isNotBlank() && (
-                            host == primaryHost ||
-                                host.endsWith(".$primaryHost") ||
-                                primaryHost.endsWith(".$host")
+                        val allowed = activeHost.isNotBlank() && (
+                            host == activeHost ||
+                                host.endsWith(".$activeHost") ||
+                                activeHost.endsWith(".$host")
                             )
                         return !allowed
                     }
@@ -348,10 +408,12 @@ internal fun NativeEmbedPlayer(
 
                     override fun onPageCommitVisible(view: WebView?, pageUrl: String?) {
                         latestLoading.value(false)
+                        EmbedAdShield.injectFallback(view)
                     }
 
                     override fun onPageFinished(view: WebView?, pageUrl: String?) {
                         latestLoading.value(false)
+                        EmbedAdShield.injectFallback(view)
                         view?.evaluateJavascript(
                             "(function(){try{var t=(document.title||'').toLowerCase();var b=(document.body&&document.body.innerText||'').trim();if(b.length<450&&/(404\\s*(?:error|not\\s*found)|file\\s*(?:was|has\\s*been)\\s*deleted|video\\s*(?:not\\s*found|unavailable)|media\\s*(?:not\\s*found|unavailable)|no\\s*playable|this\\s*video\\s*cannot\\s*be\\s*played)/i.test(t+' '+b))return 'DEAD';}catch(e){}return 'OK';})()",
                         ) { result ->
@@ -404,12 +466,18 @@ internal fun NativeEmbedPlayer(
             val webView = container.tag as? WebView ?: return@AndroidView
             val targetKey = url to normalizedHeaders
             if (webView.tag != targetKey) {
+                activeEmbedUrlRef.set(url)
+                sniffedForEmbed.set(false)
+                attemptedCandidates.clear()
+                probeCount.set(0)
                 webView.tag = targetKey
                 if (normalizedHeaders.isNotEmpty()) webView.loadUrl(url, normalizedHeaders)
                 else webView.loadUrl(url)
             }
         },
         onRelease = { container ->
+            sniffScope.cancel()
+            scriptHandlerRef.getAndSet(null)?.remove()
             val webView = container.tag as? WebView
             if (webViewRef === webView) webViewRef = null
             if (webView != null) {
@@ -423,28 +491,6 @@ internal fun NativeEmbedPlayer(
             }
         },
     )
-}
-
-private fun isEmbedAdOrTrackerHost(host: String): Boolean {
-    if (host.isBlank()) return false
-    val blocked = listOf(
-        "druggepoller.com",
-        "rowdymudwort.com",
-        "doubleclick.net",
-        "googlesyndication.com",
-        "googleadservices.com",
-        "googletagmanager.com",
-        "google-analytics.com",
-        "adservice.google.com",
-        "histats.com",
-        "popads.net",
-        "popcash.net",
-        "clarity.ms",
-        "mc.yandex.ru",
-        "scorecardresearch.com",
-        "amung.us",
-    )
-    return blocked.any { domain -> host == domain || host.endsWith(".$domain") }
 }
 
 private fun PlayerView.applySubtitleStyle(sizeSp: Float, opacity: Float, bottomPadding: Float) {

@@ -249,6 +249,12 @@ internal fun rememberMomeHaptics(): MomeHaptics {
 // 3D Corner Press Tilt + Cached Finger Touch Lamp
 // ---------------------------------------------------------------------------
 
+private class PressLampHolder {
+    var normalized: Offset = Offset.Zero
+    var touchPx: Offset = Offset.Zero
+    var bounds: IntSize = IntSize.Zero
+}
+
 internal fun Modifier.press3DTouchLamp(
     maxTilt: Float = 6.5f,
     pressedScale: Float = 0.97f,
@@ -258,9 +264,7 @@ internal fun Modifier.press3DTouchLamp(
     if (!enabled) return@composed this
     val scope = rememberCoroutineScope()
     val press = remember { Animatable(0f) }
-    var normalized by remember { mutableStateOf(Offset.Zero) }
-    var touchPx by remember { mutableStateOf(Offset.Zero) }
-    var bounds by remember { mutableStateOf(IntSize.Zero) }
+    val holder = remember { PressLampHolder() }
 
     this
         .pointerInput(Unit) {
@@ -270,18 +274,18 @@ internal fun Modifier.press3DTouchLamp(
                         .changes.firstOrNull { it.pressed } ?: continue
                     val size = this.size
                     if (size.width > 0 && size.height > 0) {
-                        touchPx = down.position
-                        normalized = Offset(
+                        holder.touchPx = down.position
+                        holder.normalized = Offset(
                             x = ((down.position.x / size.width) * 2f - 1f).coerceIn(-1f, 1f),
                             y = ((down.position.y / size.height) * 2f - 1f).coerceIn(-1f, 1f),
                         )
-                        bounds = size
+                        holder.bounds = size
                     }
                     scope.launch { press.animateTo(1f, MomeMotion.PressTilt) }
                     while (true) {
                         val ev = awaitPointerEvent(PointerEventPass.Initial)
                         val active = ev.changes.firstOrNull { it.id == down.id && it.pressed } ?: break
-                        touchPx = active.position
+                        holder.touchPx = active.position
                     }
                     scope.launch { press.animateTo(0f, MomeMotion.PressTilt) }
                 }
@@ -293,9 +297,9 @@ internal fun Modifier.press3DTouchLamp(
                 val s = 1f - (1f - pressedScale) * t
                 scaleX = s
                 scaleY = s
-                rotationX = -normalized.y * maxTilt * t
-                rotationY = normalized.x * maxTilt * t
-                cameraDistance = (bounds.width.takeIf { it > 0 }?.toFloat() ?: 900f) * 3f
+                rotationX = -holder.normalized.y * maxTilt * t
+                rotationY = holder.normalized.x * maxTilt * t
+                cameraDistance = (holder.bounds.width.takeIf { it > 0 }?.toFloat() ?: 900f) * 3f
                 transformOrigin = TransformOrigin.Center
             }
         }
@@ -313,8 +317,9 @@ internal fun Modifier.press3DTouchLamp(
                 drawContent()
                 val lit = press.value.coerceIn(0f, 1f)
                 if (lit > 0.005f && lampStrength > 0f) {
-                    translate(touchPx.x, touchPx.y) {
-                        drawRect(lamp, topLeft = -touchPx, size = size, alpha = lit)
+                    val touch = holder.touchPx
+                    translate(touch.x, touch.y) {
+                        drawRect(lamp, topLeft = -touch, size = size, alpha = lit)
                     }
                 }
             }

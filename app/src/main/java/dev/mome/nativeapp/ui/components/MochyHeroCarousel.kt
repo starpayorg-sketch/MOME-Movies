@@ -4,6 +4,8 @@ import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.Shader
 import android.graphics.drawable.BitmapDrawable
+import android.media.AudioAttributes
+import android.media.SoundPool
 import android.os.Build
 import android.os.SystemClock
 import androidx.annotation.RequiresApi
@@ -58,6 +60,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.Stable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateMapOf
@@ -70,7 +73,11 @@ import androidx.compose.runtime.snapshotFlow
 import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.BlurredEdgeTreatment
+import androidx.compose.ui.draw.blur
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.BlurredEdgeTreatment
+import androidx.compose.ui.draw.blur
 import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.draw.drawWithCache
 import androidx.compose.ui.draw.drawWithContent
@@ -153,7 +160,7 @@ private val MochyHeroSlideEasing = CubicBezierEasing(0.32f, 0f, 0.15f, 1f)
 private const val MochyHeroSlideMillis = 1150
 private const val MochyHeroAdvanceMillis = 5500L
 private const val MochyHeroStillFrom = 0.08f
-private const val MochyHeroDim = 0.36f
+private const val MochyHeroDim = 0.14f
 
 // ScrollAwayCover constants calibrated from Mochy
 private const val CoverZoom = 0.22f
@@ -233,6 +240,9 @@ internal fun MochyHeroCarousel(
     val singlePage = pageCount <= 1
 
     val gacha = remember { GachaRollState() }
+    val sounds = remember { MochyGachaSounds(context.applicationContext) }
+    DisposableEffect(sounds) { onDispose { sounds.release() } }
+    LaunchedEffect(showGacha) { if (showGacha) sounds.prepare() }
     LaunchedEffect(gachaPool) {
         if (gacha.phase != GachaRollPhase.Idle) return@LaunchedEffect
         val available = gachaPool.distinctBy { it.id }.size
@@ -247,8 +257,9 @@ internal fun MochyHeroCarousel(
             .drop(1)
             .collect {
                 if (gacha.phase != GachaRollPhase.Rolling) return@collect
+                sounds.tick()
                 val now = SystemClock.uptimeMillis()
-                if (now - lastTickTime >= 42L) {
+                if (now - lastTickTime >= 45L) {
                     lastTickTime = now
                     haptics.play(MomeHapticCue.TICK)
                 }
@@ -263,6 +274,7 @@ internal fun MochyHeroCarousel(
         if (gacha.phase == GachaRollPhase.Rolling || gacha.candidates.size < 2) return
         scope.launch {
             gacha.phase = GachaRollPhase.Rolling
+            sounds.prepare()
             try {
                 gacha.candidates = refreshGachaCandidates(gacha, gachaPool)
                 val candidates = gacha.candidates
@@ -278,6 +290,7 @@ internal fun MochyHeroCarousel(
                 val won = candidates[winner]
                 gacha.result = won
                 gacha.phase = GachaRollPhase.Landed
+                sounds.win()
                 haptics.play(MomeHapticCue.CONFIRM)
                 launch {
                     gacha.landPop.snapTo(1f)
@@ -395,6 +408,7 @@ internal fun MochyHeroCarousel(
                     MochyGachaPage(
                         state = gacha,
                         pageOffset = pageOffset,
+                        isScrolledOff = { scrollProgress() >= 0.95f },
                         wipeCurve = { wipeCurve },
                         transitionBlur = edgeBlur,
                         washTarget = washTarget,
@@ -513,11 +527,12 @@ private fun MochyHeroSlidePage(
             val request = remember(slide.imageUrl, context) {
                 ImageRequest.Builder(context)
                     .data(slide.imageUrl)
-                    .crossfade(280)
+                    .size(1080, 1280)
+                    .crossfade(180)
                     .build()
             }
             val imgModifier = if (dynamicBg && Build.VERSION.SDK_INT >= 33 && slide.imageUrl.isNotBlank()) {
-                Modifier.fillMaxSize().progressiveVerticalBlur(maxRadiusDp = 32f, growDown = true, ramp = 0.45f)
+                Modifier.fillMaxSize().progressiveVerticalBlur(maxRadiusDp = 22f, growDown = true, startFrac = 0.48f, ramp = 0.46f)
             } else {
                 Modifier.fillMaxSize()
             }
@@ -529,9 +544,27 @@ private fun MochyHeroSlidePage(
                 onSuccess = { loadingArt = false },
                 onError = { loadingArt = false },
             )
+            if (dynamicBg && Build.VERSION.SDK_INT in Build.VERSION_CODES.S until 33 && slide.imageUrl.isNotBlank()) {
+                Box(
+                    Modifier.fillMaxSize().graphicsLayer { compositingStrategy = CompositingStrategy.Offscreen }.drawWithCache {
+                        val mask = Brush.verticalGradient(*smoothstepColorStops(Color.Black, 0.48f, 0.88f, 1f, steps = 9))
+                        onDrawWithContent {
+                            drawContent()
+                            drawRect(mask, blendMode = BlendMode.DstIn)
+                        }
+                    },
+                ) {
+                    AsyncImage(
+                        model = request,
+                        contentDescription = null,
+                        modifier = Modifier.fillMaxSize().blur(24.dp, BlurredEdgeTreatment.Rectangle),
+                        contentScale = ContentScale.Crop,
+                    )
+                }
+            }
         }
 
-        // Mochy 7-stop scrim merging 36% dim + top bar protection + wash melt
+        // Mochy half-clear / half-soft scrim keeping upper poster artwork bright and crisp
         MochyHeroScrims(washTarget = washTarget)
 
         Box(
@@ -566,15 +599,15 @@ private fun BoxScope.MochyHeroScrims(washTarget: Color) {
         modifier = Modifier
             .matchParentSize()
             .drawWithCache {
-                val topEnd = 0.463f
-                val bottomStart = 0.44f
-                val bottomEnd = 0.989f
+                val topEnd = 0.24f
+                val bottomStart = 0.48f
+                val bottomEnd = 0.985f
                 val scrim = Brush.verticalGradient(
-                    0f to heroScrimBlack(0.76f),
-                    0.475f * topEnd to heroScrimBlack(0.46f),
+                    0f to heroScrimBlack(0.68f),
+                    0.5f * topEnd to heroScrimBlack(0.32f),
                     topEnd to heroScrimBlack(0f),
                     bottomStart to Color.Transparent,
-                    bottomStart + 0.48f * (bottomEnd - bottomStart) to washTarget.copy(alpha = 0.64f),
+                    bottomStart + 0.46f * (bottomEnd - bottomStart) to washTarget.copy(alpha = 0.62f),
                     bottomEnd to washTarget,
                     1f to washTarget,
                     startY = 0f,
@@ -1005,6 +1038,45 @@ private fun Modifier.pageTextDrift(pageOffset: () -> Float): Modifier = graphics
 // Mochy Gacha "Roll" Card (Slot Drum Reel + AGSL Mesh + Pointer Kick + 5-Pip Die)
 // ---------------------------------------------------------------------------
 
+private class MochyGachaSounds(private val context: Context) {
+    private var pool: SoundPool? = null
+    private var tickSound = 0
+    private var winSound = 0
+    private var lastTick = 0L
+
+    fun prepare() {
+        if (pool != null) return
+        val created = SoundPool.Builder()
+            .setMaxStreams(4)
+            .setAudioAttributes(
+                AudioAttributes.Builder()
+                    .setUsage(AudioAttributes.USAGE_GAME)
+                    .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
+                    .build(),
+            )
+            .build()
+        tickSound = created.load(context, R.raw.gacha_tick, 1)
+        winSound = created.load(context, R.raw.gacha_win, 1)
+        pool = created
+    }
+
+    fun tick() {
+        val now = SystemClock.uptimeMillis()
+        if (now - lastTick < 28L) return
+        lastTick = now
+        pool?.play(tickSound, 0.5f, 0.5f, 1, 0, 0.94f + Random.nextFloat() * 0.12f)
+    }
+
+    fun win() {
+        pool?.play(winSound, 0.75f, 0.75f, 2, 0, 1f)
+    }
+
+    fun release() {
+        pool?.release()
+        pool = null
+    }
+}
+
 private enum class GachaRollPhase { Idle, Rolling, Landed }
 
 @Stable
@@ -1141,6 +1213,7 @@ private fun reelDistance(index: Int, reel: Float, count: Int): Float {
 private fun MochyGachaPage(
     state: GachaRollState,
     pageOffset: () -> Float,
+    isScrolledOff: () -> Boolean,
     wipeCurve: () -> Float,
     transitionBlur: Boolean,
     washTarget: Color,
@@ -1165,6 +1238,7 @@ private fun MochyGachaPage(
     val below = remember { mutableStateOf(GachaDefaultTint.deep) }
     val clock = remember { mutableFloatStateOf(0f) }
     val speed = remember { mutableFloatStateOf(0f) }
+    val currentScrolledOff by rememberUpdatedState(isScrolledOff)
 
     LaunchedEffect(state) {
         var lastNanos = 0L
@@ -1172,9 +1246,9 @@ private fun MochyGachaPage(
         var idleTime = 0f
         var wasBusy = false
         while (isActive) {
-            if (abs(pageOffset()) >= 0.999f) {
+            if (abs(pageOffset()) >= 0.999f || currentScrolledOff()) {
                 lastNanos = 0L
-                snapshotFlow { abs(pageOffset()) < 0.999f }.first { it }
+                snapshotFlow { abs(pageOffset()) < 0.999f && !currentScrolledOff() }.first { it }
                 continue
             }
             withFrameNanos { now ->
@@ -1340,8 +1414,14 @@ private fun MochyGachaPage(
             val blankCover = remember { ColorPainter(Color.White.copy(alpha = 0.18f)) }
             candidates.forEachIndexed { index, slide ->
                 key(slide.id) {
+                    val coverRequest = remember(slide.imageUrl, context) {
+                        ImageRequest.Builder(context)
+                            .data(slide.imageUrl)
+                            .size(512, 512)
+                            .build()
+                    }
                     AsyncImage(
-                        model = slide.imageUrl,
+                        model = coverRequest,
                         contentDescription = null,
                         contentScale = ContentScale.Crop,
                         placeholder = blankCover,

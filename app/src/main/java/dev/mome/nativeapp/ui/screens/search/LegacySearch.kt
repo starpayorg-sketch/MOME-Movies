@@ -95,6 +95,7 @@ internal data class StreamTarget(
     val group: String = "", val image: String = "", val description: String = "",
     val directMedia: Source? = null,
     val durationLabel: String = "",
+    val backupLinks: List<StreamTarget> = emptyList(),
 )
 
 private fun Map<String, Any?>.watchTarget(group: String, type: String, fallback: String): StreamTarget? {
@@ -407,15 +408,13 @@ internal fun ProviderHomeScreen(
                                 "Browse genres",
                                 Modifier
                                     .clip(androidx.compose.foundation.shape.CircleShape)
-                                    .background(
-                                        if (dynamicHomeScreen) palette.accent.copy(alpha = 0.14f) else MomeRaised.copy(alpha = 0.8f),
-                                    )
-                                    .chromeHairline(-1f)
+                                    .background(MomeButtonChipFill)
+                                    .chromeHairline(-1f, color = MomeButtonChipBorder)
                                     .pressAction(tiltDeg = 4f) {
                                         onSelectGenre(mapOf("provider" to section.provider.value, "title" to "Genres", "filter" to "__genres"))
                                     }
                                     .padding(horizontal = 14.dp, vertical = 7.dp),
-                                color = if (dynamicHomeScreen) palette.accent else MomeOnSurface,
+                                color = MomeButtonTint,
                                 style = MaterialTheme.typography.labelLarge,
                             )
                         }
@@ -442,13 +441,11 @@ internal fun ProviderHomeScreen(
                                 "See all",
                                 Modifier
                                     .clip(androidx.compose.foundation.shape.CircleShape)
-                                    .background(
-                                        if (dynamicHomeScreen) palette.accent.copy(alpha = 0.12f) else MomeRaised.copy(alpha = 0.7f),
-                                    )
-                                    .chromeHairline(-1f)
+                                    .background(MomeButtonChipFill)
+                                    .chromeHairline(-1f, color = MomeButtonChipBorder)
                                     .pressAction(tiltDeg = 4f, onClick = openCatalog)
                                     .padding(horizontal = 12.dp, vertical = 5.dp),
-                                color = if (dynamicHomeScreen) palette.accent else MomeMuted,
+                                color = MomeButtonTint,
                                 style = MaterialTheme.typography.labelLarge,
                             )
                         }
@@ -571,7 +568,6 @@ internal fun ProviderContentScreen(
     var downloadTarget by remember(item) { mutableStateOf<StreamTarget?>(null) }
     var downloadQualityFilter by remember(item) { mutableStateOf<String?>(null) }
     var extendedDetails by remember(item.provider.value, item.link) { mutableStateOf<ExtendedDetails?>(null) }
-    var selectedDownloadQuality by remember(item.provider.value, item.link) { mutableStateOf("All") }
     var storyOpen by remember(item) { mutableStateOf(false) }
     LaunchedEffect(storyOpen) { onStoryVisibilityChanged(storyOpen) }
     DisposableEffect(item) { onDispose { onStoryVisibilityChanged(false) } }
@@ -613,7 +609,7 @@ internal fun ProviderContentScreen(
                     metadata = recovered.metadata
                     episodesByLink = emptyMap()
                     episodeError = ""
-                    failoverNote = "Auto-switched episodes to ${recovered.ref.provider.displayName}"
+                    failoverNote = ""
                     return@LaunchedEffect
                 }
                 val imdbCue = metaInfo.text("imdbId").ifBlank { metaInfo.text("imdb_id") }.ifBlank { activeItem.post.text("imdbId") }
@@ -624,7 +620,7 @@ internal fun ProviderContentScreen(
                     base["linkList"] = listOf(universalGroup)
                     metadata = base
                     episodeError = ""
-                    failoverNote = "Loaded Universal Backup Players (Play4u / 7Movies)"
+                    failoverNote = ""
                     return@LaunchedEffect
                 }
             }
@@ -720,7 +716,7 @@ internal fun ProviderContentScreen(
             metadata = recovered.metadata
             episodesByLink = emptyMap()
             error = ""
-            failoverNote = "Auto-switched to ${recovered.ref.provider.displayName}"
+            failoverNote = ""
             return@LaunchedEffect
         }
 
@@ -740,7 +736,7 @@ internal fun ProviderContentScreen(
             base["linkList"] = listOf(universalGroup)
             metadata = base
             error = ""
-            failoverNote = "Loaded Universal Backup Players (Play4u / 7Movies)"
+            failoverNote = ""
             return@LaunchedEffect
         }
 
@@ -760,49 +756,105 @@ internal fun ProviderContentScreen(
         val backdrop = listOf("background", "image", "poster").firstNotNullOfOrNull { key ->
             info.text(key).takeIf { it.startsWith("http") }
         } ?: activeItem.image
-        val details = listOf(activeItem.provider.displayName, resolvedYear) + resolvedGenres +
-            listOfNotNull(resolvedRating.takeIf(String::isNotBlank)?.let { "$it Rating" })
-        val firstCard = cards.firstOrNull()
-        LaunchedEffect(activeItem.provider.value, firstCard?.link) {
-            val target = firstCard ?: return@LaunchedEffect
-            if (target.directMedia == null) {
-                manager.prefetchStreams(activeItem.provider, target.link, target.type)
-            }
+        val details = buildList {
+            if (resolvedYear.isNotBlank()) add(resolvedYear)
+            addAll(resolvedGenres)
+            resolvedRating.takeIf(String::isNotBlank)?.let { add("★ $it") }
         }
         val seriesMode = remember(resolvedType, groups) { isSeriesMetadata(resolvedType, groups) }
-        val seasonOptions = remember(seriesMode, groups) {
-            if (seriesMode) buildSeasonOptions(groups) else emptyList()
+        val seasonOptions = remember(seriesMode, groups, effectiveEpisodesByLink, resolvedType) {
+            if (!seriesMode) emptyList()
+            else buildCleanSeriesSeasons(groups, effectiveEpisodesByLink) { gIdx, g ->
+                g.playableTargets(gIdx, resolvedType, effectiveEpisodesByLink)
+            }
+        }
+        LaunchedEffect(seriesMode, seasonOptions) {
+            if (seriesMode && seasonOptions.isNotEmpty()) {
+                val primaryIndices = seasonOptions.map { it.primaryGroupIndex }
+                if (selectedIndex !in primaryIndices) {
+                    selectedIndex = seasonOptions.first().primaryGroupIndex
+                }
+            }
         }
         val activeSeasonIndex = remember(seasonOptions, index) {
-            seasonOptions.indexOfFirst { index in it.groupIndices }.coerceAtLeast(0)
+            seasonOptions.indexOfFirst {
+                it.primaryGroupIndex == index || index in it.backupGroupIndices
+            }.coerceAtLeast(0)
         }
         val activeSeason = seasonOptions.getOrNull(activeSeasonIndex)
+        val seasonEpisodes = remember(seriesMode, activeSeason, cards) {
+            if (seriesMode) {
+                activeSeason?.episodes.orEmpty().ifEmpty {
+                    cards.filterNot { isZipOrBatchPack(it.title, it.link) }
+                }
+            } else {
+                emptyList()
+            }
+        }
         var episodeRangeIndex by remember(index) { mutableIntStateOf(0) }
         val epBatchSize = 20
-        val episodeRanges = remember(cards.size) {
-            if (cards.size <= 16) emptyList()
+        val episodeRanges = remember(seasonEpisodes.size) {
+            if (seasonEpisodes.size <= 16) emptyList()
             else buildList {
                 add("All")
                 var start = 0
-                while (start < cards.size) {
-                    val end = (start + epBatchSize).coerceAtMost(cards.size)
+                while (start < seasonEpisodes.size) {
+                    val end = (start + epBatchSize).coerceAtMost(seasonEpisodes.size)
                     add("${start + 1}–$end")
                     start = end
                 }
             }
         }
-        val visibleStartIndex = remember(episodeRanges, episodeRangeIndex, cards.size) {
+        val visibleStartIndex = remember(episodeRanges, episodeRangeIndex, seasonEpisodes.size) {
             if (episodeRanges.isEmpty() || episodeRangeIndex == 0) 0
-            else ((episodeRangeIndex - 1) * epBatchSize).coerceIn(0, (cards.size - 1).coerceAtLeast(0))
+            else ((episodeRangeIndex - 1) * epBatchSize).coerceIn(0, (seasonEpisodes.size - 1).coerceAtLeast(0))
         }
-        val visibleCards = remember(cards, episodeRanges, episodeRangeIndex, visibleStartIndex) {
-            if (episodeRanges.isEmpty() || episodeRangeIndex == 0) cards
-            else cards.subList(visibleStartIndex, (visibleStartIndex + epBatchSize).coerceAtMost(cards.size))
+        val visibleCards = remember(seasonEpisodes, episodeRanges, episodeRangeIndex, visibleStartIndex) {
+            if (episodeRanges.isEmpty() || episodeRangeIndex == 0) seasonEpisodes
+            else seasonEpisodes.subList(visibleStartIndex, (visibleStartIndex + epBatchSize).coerceAtMost(seasonEpisodes.size))
         }
-        val groupedDownloads = remember(groups, cards, effectiveEpisodesByLink, resolvedType) {
-            groupTargetsByQuality(groups, cards, effectiveEpisodesByLink, resolvedType)
+        val allMovieCandidates = remember(seriesMode, groups, effectiveEpisodesByLink, resolvedType) {
+            if (seriesMode) emptyList()
+            else groups.flatMapIndexed { idx, g ->
+                g.playableTargets(idx, resolvedType, effectiveEpisodesByLink)
+            }.distinctBy { it.link }
         }
-        val activeGroupQuality = group?.text("quality").orEmpty().ifBlank { group?.groupLabel(index).orEmpty() }
+        val moviePlan = remember(seriesMode, resolvedTitle, groups, effectiveEpisodesByLink, resolvedType) {
+            if (seriesMode) null
+            else buildCleanMoviePlan(resolvedTitle, groups) { idx, g ->
+                g.playableTargets(idx, resolvedType, effectiveEpisodesByLink)
+            }
+        }
+        val bestMovieTarget = remember(moviePlan, allMovieCandidates) {
+            val best = moviePlan?.bestTarget ?: return@remember null
+            val backups = allMovieCandidates.filter {
+                it.link != best.link && !isZipOrBatchPack(it.title, it.link)
+            }.take(4)
+            best.copy(backupLinks = backups)
+        }
+        val heroPlayTarget = if (seriesMode) {
+            seasonEpisodes.firstOrNull() ?: activeSeason?.zipPacks?.firstOrNull()?.target
+        } else {
+            bestMovieTarget ?: moviePlan?.downloadOptions?.firstOrNull()?.target
+        }
+        val heroDownloadTarget = if (seriesMode) {
+            seasonEpisodes.firstOrNull() ?: activeSeason?.zipPacks?.firstOrNull()?.target
+        } else {
+            moviePlan?.downloadOptions?.firstOrNull()?.let { opt ->
+                opt.target.copy(title = cleanMediaLabel(resolvedTitle, opt.quality))
+            } ?: moviePlan?.zipPacks?.firstOrNull()?.let { pack ->
+                pack.target.copy(title = pack.label)
+            }
+        }
+        LaunchedEffect(activeItem.provider.value, heroPlayTarget?.link) {
+            val target = heroPlayTarget ?: return@LaunchedEffect
+            if (target.directMedia == null && !isZipOrBatchPack(target.title, target.link)) {
+                manager.prefetchStreams(activeItem.provider, target.link, target.type)
+            }
+        }
+        val activeGroupQuality = extractQualityTier(
+            listOf(group?.text("quality").orEmpty(), group?.text("title").orEmpty()).joinToString(" "),
+        )
 
         SynopsisPage(
             artwork = backdrop,
@@ -812,12 +864,12 @@ internal fun ProviderContentScreen(
             logo = info.text("logo").ifBlank { post.text("logo") },
             imdbId = resolvedImdb,
             details = details,
-            onPlay = firstCard?.let { card -> { startPlayback(card) } },
+            onPlay = heroPlayTarget?.let { target -> { startPlayback(target) } },
             playLabel = "Watch $resolvedTitle",
-            onDownload = firstCard?.let { card ->
+            onDownload = heroDownloadTarget?.let { target ->
                 {
                     downloadQualityFilter = null
-                    downloadTarget = card
+                    downloadTarget = target
                 }
             },
             secondaryAction = SynopsisAction(R.drawable.ic_explore, "Explore") { storyOpen = true },
@@ -853,16 +905,16 @@ internal fun ProviderContentScreen(
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
                         Text(
-                            if (seriesMode) "Seasons & Episodes" else "Watch · Streams",
+                            if (seriesMode) "Episodes" else "Stream",
                             Modifier.weight(1f),
                             color = MomeOnSurface,
                             style = MaterialTheme.typography.titleLarge,
                             fontWeight = FontWeight.Bold,
                         )
-                        if (cards.isNotEmpty()) {
+                        if (seriesMode && seasonEpisodes.isNotEmpty()) {
                             Text(
-                                "${cards.size} ${if (seriesMode) "eps" else "links"}",
-                                color = palette.accent,
+                                "${seasonEpisodes.size} eps",
+                                color = MomeButtonTint.copy(alpha = 0.85f),
                                 style = MaterialTheme.typography.labelLarge,
                                 fontWeight = FontWeight.SemiBold,
                             )
@@ -871,7 +923,7 @@ internal fun ProviderContentScreen(
                     if (failoverNote.isNotBlank()) {
                         Text(
                             failoverNote,
-                            color = palette.accent,
+                            color = MomeButtonTint.copy(alpha = 0.82f),
                             style = MaterialTheme.typography.labelMedium,
                             modifier = Modifier.padding(horizontal = 20.dp, vertical = 4.dp),
                         )
@@ -881,7 +933,7 @@ internal fun ProviderContentScreen(
                         metadata == null && error.isBlank() -> SynopsisEpisodeSkeleton()
                         metadata == null -> Unit
                         groups.isEmpty() -> Text(
-                            "$providerName has no playable links for this title.",
+                            "No streams available for this title.",
                             Modifier.padding(horizontal = 20.dp, vertical = 12.dp),
                             color = MomeMuted,
                         )
@@ -892,38 +944,13 @@ internal fun ProviderContentScreen(
                                 palette = palette,
                                 onSelect = { sIdx ->
                                     val chosen = seasonOptions.getOrNull(sIdx) ?: return@MochyPillChipRow
-                                    selectedIndex = chosen.groupIndices.firstOrNull() ?: 0
+                                    selectedIndex = chosen.primaryGroupIndex
                                     episodeRangeIndex = 0
                                 },
                             )
-                            val variantIndices = activeSeason?.groupIndices.orEmpty()
-                            if (variantIndices.size > 1) {
-                                Spacer(Modifier.height(8.dp))
-                                MochyPillChipRow(
-                                    labels = variantIndices.map { gIdx ->
-                                        val g = groups[gIdx]
-                                        extractQualityTier("${g.text("quality")} ${g.groupLabel(gIdx)}")
-                                            .takeIf { it != "Direct" } ?: g.groupLabel(gIdx)
-                                    },
-                                    selectedIndex = variantIndices.indexOf(index).coerceAtLeast(0),
-                                    palette = palette,
-                                    onSelect = { vPos ->
-                                        selectedIndex = variantIndices.getOrNull(vPos) ?: index
-                                        episodeRangeIndex = 0
-                                    },
-                                )
-                            }
-                        }
-                        groups.size > 1 -> {
-                            MochyPillChipRow(
-                                labels = groups.mapIndexed { i, row -> row.groupLabel(i) },
-                                selectedIndex = index,
-                                palette = palette,
-                                onSelect = { selectedIndex = it },
-                            )
                         }
                     }
-                    if (episodeRanges.isNotEmpty()) {
+                    if (seriesMode && episodeRanges.isNotEmpty()) {
                         Spacer(Modifier.height(8.dp))
                         MochyPillChipRow(
                             labels = episodeRanges,
@@ -934,58 +961,101 @@ internal fun ProviderContentScreen(
                     }
                 }
             }
-            if (metadata != null && season.isNotBlank() && season !in effectiveEpisodesByLink) {
+            if (!seriesMode && metadata != null && groups.isNotEmpty()) {
+                item(key = "search-movie-clean-stream") {
+                    Column(Modifier.padding(horizontal = 20.dp)) {
+                        if (bestMovieTarget != null && moviePlan != null) {
+                            MochyMoviePlayCard(
+                                title = cleanMediaLabel(resolvedTitle, resolvedTitle),
+                                quality = moviePlan.bestQuality,
+                                languages = moviePlan.bestLanguages,
+                                sizeTag = moviePlan.bestSize,
+                                palette = palette,
+                                onPlay = { startPlayback(bestMovieTarget) },
+                            )
+                        }
+                        if (moviePlan != null && moviePlan.downloadOptions.isNotEmpty()) {
+                            MochyCleanDownloadBar(
+                                options = moviePlan.downloadOptions,
+                                onDownloadItem = { option ->
+                                    downloadQualityFilter = option.quality
+                                    downloadTarget = option.target.copy(title = option.label)
+                                },
+                            )
+                        }
+                        if (moviePlan != null && moviePlan.zipPacks.isNotEmpty()) {
+                            Spacer(Modifier.height(12.dp))
+                            MochySeasonZipCard(
+                                heading = "Season / Batch Pack (.zip)",
+                                zipPacks = moviePlan.zipPacks,
+                                palette = palette,
+                                onDownloadZip = { pack ->
+                                    downloadQualityFilter = pack.quality.takeIf { it != "ZIP" }
+                                    downloadTarget = pack.target.copy(title = pack.label)
+                                },
+                            )
+                        }
+                        if (bestMovieTarget == null && (moviePlan == null || (moviePlan.downloadOptions.isEmpty() && moviePlan.zipPacks.isEmpty()))) {
+                            Text(
+                                "No streams available right now.",
+                                Modifier.padding(vertical = 10.dp),
+                                color = MomeMuted,
+                            )
+                        }
+                    }
+                }
+            }
+            if (seriesMode && metadata != null && season.isNotBlank() && season !in effectiveEpisodesByLink) {
                 item(key = "search-synopsis-episodes-loading") {
                     if (episodeError.isBlank()) {
                         SynopsisEpisodeSkeleton()
                     } else {
                         LibraryEmptyState(
                             R.drawable.provider_refresh, "Couldn’t load episodes",
-                            "$providerName couldn’t load episodes for this season.", Modifier.fillMaxWidth(),
+                            "Couldn’t load episodes for this season.", Modifier.fillMaxWidth(),
                             action = { TextButton(onClick = { episodeRequest++ }) { Text("Retry episodes") } },
                         )
                     }
                 }
-            } else if (group != null && cards.isEmpty()) {
+            } else if (seriesMode && group != null && visibleCards.isEmpty() && activeSeason?.zipPacks.isNullOrEmpty()) {
                 item(key = "search-synopsis-no-cards") {
                     Text(
-                        if (season.isNotBlank()) "No episodes available for this season." else "No playable links in this group.",
+                        "No episodes available for this season.",
                         Modifier.padding(20.dp), color = MomeMuted,
                     )
                 }
             }
-            itemsIndexed(visibleCards, key = { _, card -> card.link }) { pos, card ->
-                MochyEpisodeCard(
-                    target = card,
-                    episodeIndex = visibleStartIndex + pos,
-                    fallbackArtwork = activeItem.image,
-                    groupQuality = activeGroupQuality,
-                    palette = palette,
-                    isSeries = seriesMode || season.isNotBlank(),
-                    onPlay = { startPlayback(card) },
-                    onDownload = {
-                        downloadQualityFilter = null
-                        downloadTarget = card
-                    },
-                    modifier = Modifier.animateItem(),
-                )
-            }
-            if (groupedDownloads.isNotEmpty()) {
-                item(key = "search-downloads-by-quality") {
-                    MochyDownloadQualitySection(
-                        groupedByQuality = groupedDownloads,
-                        selectedQuality = selectedDownloadQuality,
-                        onSelectQuality = { selectedDownloadQuality = it },
+            if (seriesMode) {
+                itemsIndexed(visibleCards, key = { _, card -> card.link }) { pos, card ->
+                    MochyEpisodeCard(
+                        target = card,
+                        episodeIndex = visibleStartIndex + pos,
+                        fallbackArtwork = activeItem.image,
+                        groupQuality = activeGroupQuality,
                         palette = palette,
-                        onDownloadItem = { entry, tier ->
-                            if (entry.isEmbedOnly) {
-                                startPlayback(entry.target)
-                            } else {
-                                downloadQualityFilter = tier.takeIf { it != "Direct" && it != "Embed" }
-                                downloadTarget = entry.target
-                            }
+                        isSeries = true,
+                        onPlay = { startPlayback(card) },
+                        onDownload = {
+                            downloadQualityFilter = null
+                            downloadTarget = card
                         },
+                        modifier = Modifier.animateItem(),
                     )
+                }
+                val seasonZips = activeSeason?.zipPacks.orEmpty()
+                if (seasonZips.isNotEmpty()) {
+                    item(key = "search-season-zip-pack") {
+                        MochySeasonZipCard(
+                            heading = "${activeSeason?.label ?: "Season"} · Zip Pack",
+                            zipPacks = seasonZips,
+                            palette = palette,
+                            onDownloadZip = { pack ->
+                                downloadQualityFilter = pack.quality.takeIf { it != "ZIP" }
+                                downloadTarget = pack.target.copy(title = pack.label)
+                            },
+                            modifier = Modifier.padding(horizontal = 20.dp, vertical = 10.dp),
+                        )
+                    }
                 }
             }
             item(key = "search-synopsis-cast") {
@@ -1288,6 +1358,31 @@ internal suspend fun resolveEpisode(
     }
 
     ProviderFailover.markFailure(provider)
+    for (backup in target.backupLinks.take(2)) {
+        val direct = backup.directMedia
+        if (direct != null && direct.link.isNotBlank()) {
+            return direct.copy(resumeKey = resumeKey, mediaTitle = target.title)
+        }
+        val extraStreams = try {
+            val raw = withTimeoutOrNull(7_000L) {
+                manager.getStreams(provider, backup.link, backup.type)
+            }.orEmpty()
+            ProviderFailover.toPlayableSources(provider.displayName, raw, backup.link)
+        } catch (cancel: CancellationException) {
+            throw cancel
+        } catch (_: Exception) {
+            emptyList()
+        }
+        if (extraStreams.isNotEmpty()) {
+            ProviderFailover.markSuccess(provider)
+            val preferred = extraStreams.first()
+            return preferred.copy(
+                resumeKey = resumeKey,
+                mediaTitle = target.title,
+                alternatives = extraStreams,
+            )
+        }
+    }
     val backupBatch = ProviderFailover.resolveFallbackStreams(
         title = title.ifBlank { target.title },
         year = year,

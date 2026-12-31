@@ -65,6 +65,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -180,7 +181,7 @@ private fun FloatingPillNavigationBar(
     val haptics = rememberMomeHaptics()
     val lightMode = isMomeLightMode
     val wash = palette?.wash ?: if (lightMode) Color(0xFFFFFFFF) else MomeChromeTokens.DarkChromeTint
-    val accent = palette?.accent ?: MomeOnSurface
+    val accent = MomeButtonTint
     val navTint = MomeOnSurface
     val destinations = remember(hideDownloads) {
         listOf("Home", "Downloads", "Watchlist", "Settings").filterNot { hideDownloads && it == "Downloads" }
@@ -458,7 +459,7 @@ internal fun ProviderDrawerPanel(
     onManageProviders: () -> Unit,
 ) {
     val wash = palette?.wash ?: if (lightMode) Color(0xFFFFFFFF) else Color(0xFF141416)
-    val accent = palette?.accent ?: MomeOnSurface
+    val accent = MomeButtonTint
     val sheetShape = RoundedCornerShape(topEnd = 22.dp, bottomEnd = 22.dp)
     val sheetBg = when {
         dynamicHomeScreen -> wash.copy(alpha = if (backdrop != null) (if (lightMode) 0.84f else 0.56f) else (if (lightMode) 0.96f else 0.88f))
@@ -770,6 +771,7 @@ internal fun HomeActions(
     palette: SynopsisPalette? = null,
 ) {
     val barWash = palette?.wash ?: MomeChromeTokens.DarkChromeTint
+    val showBackdropBlur by remember { derivedStateOf { scrollFraction() > 0.01f } }
     Box(Modifier.fillMaxWidth()) {
         // Scroll-coupled BarGlass backdrop (grows smoothly as content scrolls under top chrome)
         Box(
@@ -788,7 +790,7 @@ internal fun HomeActions(
                     }
                 },
         ) {
-            if (backdrop != null && scrollFraction() > 0.01f) {
+            if (backdrop != null && showBackdropBlur) {
                 BackdropSample(backdrop, origin, Modifier.matchParentSize(), lens = false)
             }
             Box(
@@ -856,7 +858,7 @@ internal fun ProviderHero(
     Box(Modifier.fillMaxWidth().height(HomeHeroHeight).clip(heroShape).background(heroBg)) {
         if (loadingArtwork) HomeArtworkSkeleton(Modifier.matchParentSize())
         val imgModifier = if (dynamicBg && Build.VERSION.SDK_INT >= 33 && image.isNotBlank()) {
-            Modifier.matchParentSize().progressiveVerticalBlur(maxRadiusDp = 34f, growDown = true, ramp = 0.45f)
+            Modifier.matchParentSize().progressiveVerticalBlur(maxRadiusDp = 20f, growDown = true, startFrac = 0.48f, ramp = 0.46f)
         } else {
             Modifier.matchParentSize()
         }
@@ -871,7 +873,7 @@ internal fun ProviderHero(
         if (dynamicBg && palette != null && Build.VERSION.SDK_INT in Build.VERSION_CODES.S until 33 && image.isNotBlank()) {
             Box(
                 Modifier.matchParentSize().graphicsLayer { compositingStrategy = CompositingStrategy.Offscreen }.drawWithCache {
-                    val mask = Brush.verticalGradient(*smoothstepColorStops(Color.Black, 0.50f, 0.88f, 1f, steps = 9))
+                    val mask = Brush.verticalGradient(*smoothstepColorStops(Color.Black, 0.48f, 0.88f, 1f, steps = 9))
                     onDrawWithContent {
                         drawContent()
                         drawRect(mask, blendMode = BlendMode.DstIn)
@@ -881,17 +883,17 @@ internal fun ProviderHero(
                 AsyncImage(
                     model = image,
                     contentDescription = null,
-                    modifier = Modifier.matchParentSize().blur(42.dp, BlurredEdgeTreatment.Rectangle),
+                    modifier = Modifier.matchParentSize().blur(24.dp, BlurredEdgeTreatment.Rectangle),
                     contentScale = ContentScale.Crop,
                 )
             }
         }
         // Glare-adaptive top vignette + 12-stop smoothstep CoverMelt bottom transition
-        val topShadeStrength = palette?.topShade?.coerceIn(0.22f, 0.55f) ?: 0.34f
+        val topShadeStrength = palette?.topShade?.coerceIn(0.18f, 0.42f) ?: 0.26f
         Box(
             Modifier
                 .fillMaxWidth()
-                .height(148.dp)
+                .height(120.dp)
                 .background(
                     Brush.verticalGradient(*smoothstepColorStops(Color.Black, 0f, 1f, topShadeStrength, steps = 8, invert = true)),
                 ),
@@ -900,7 +902,7 @@ internal fun ProviderHero(
             Modifier
                 .matchParentSize()
                 .background(
-                    Brush.verticalGradient(*smoothstepColorStops(washTarget, startFrac = 0.40f, fullFrac = 0.98f, peakAlpha = 1f, steps = 12)),
+                    Brush.verticalGradient(*smoothstepColorStops(washTarget, startFrac = 0.48f, fullFrac = 0.98f, peakAlpha = 1f, steps = 12)),
                 ),
         )
         Column(
@@ -916,9 +918,9 @@ internal fun ProviderHero(
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
             )
-            val btnContainer = if (dynamicBg && palette != null) palette.accent else MaterialTheme.colorScheme.primary
+            val btnContainer = MomeButtonTint
             val isLight = btnContainer.luminance() > 0.5f
-            val btnContent = if (isLight) Color.Black else Color.White
+            val btnContent = MomeButtonActiveText
             Row(
                 modifier = Modifier
                     .padding(top = 16.dp)

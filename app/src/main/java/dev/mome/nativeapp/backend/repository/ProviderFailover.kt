@@ -322,9 +322,9 @@ internal object ProviderFailover {
     ): Map<String, Any?>? {
         val sources = buildUniversalBackupSources(imdbId, tmdbId, type)
         if (sources.isEmpty()) return null
-        val directLinks = sources.map { src ->
+        val directLinks = sources.mapIndexed { idx, src ->
             mapOf(
-                "title" to "${src.label} · ${title.ifBlank { "Stream" }}",
+                "title" to title.ifBlank { "Stream ${idx + 1}" },
                 "server" to src.label,
                 "link" to src.url,
                 "headers" to src.headers,
@@ -334,7 +334,7 @@ internal object ProviderFailover {
             )
         }
         return mapOf(
-            "title" to "Universal Backup Players (Embed)",
+            "title" to "Streaming",
             "quality" to "Auto",
             "directLinks" to directLinks,
         )
