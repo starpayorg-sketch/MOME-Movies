@@ -22,6 +22,7 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.graphicsLayer
@@ -53,6 +54,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
 private const val SOURCE_STALL_TIMEOUT_MS = 11_000L
+private const val HEADLESS_EXTRACT_TIMEOUT_MS = 16_000L
 
 // Render on the activity window so video, system bars and PiP share one surface.
 private typealias PlayerLayer = @Composable () -> Unit
@@ -172,6 +174,9 @@ internal fun WatchScreen(
     onRelated: (ProviderContentRef) -> Unit,
     onExhausted: (suspend () -> Source?)? = null,
     resumeMedia: dev.mome.nativeapp.ResumeMedia? = null,
+    tmdbId: String = "",
+    seasonNum: Int? = null,
+    episodeNum: Int? = null,
 ) {
     val activity = LocalActivity.current as ComponentActivity
     val window = activity.window
@@ -192,6 +197,14 @@ internal fun WatchScreen(
     var resize by remember {
         mutableIntStateOf(prefs.getInt("resizeMode", AspectRatioFrameLayout.RESIZE_MODE_FIT))
     }
+    var audioBoostGainMb by remember { mutableIntStateOf(prefs.getInt("audioBoostGainMb", 0)) }
+    var seekStepSec by remember { mutableIntStateOf(prefs.getInt("seekStepSec", 10)) }
+    var preferredAudioLang by remember { mutableStateOf(prefs.getString("preferredAudioLang", "").orEmpty()) }
+    var captionSize by remember { mutableFloatStateOf(prefs.getFloat("captionSize", 16f)) }
+    var captionOpacity by remember { mutableFloatStateOf(prefs.getFloat("captionOpacity", 1f)) }
+    var captionBottomPadding by remember { mutableFloatStateOf(prefs.getFloat("captionBottomPadding", 10f)) }
+    var subtitleOffsetMs by remember(source.resumeKey) { mutableLongStateOf(0L) }
+    var showStats by remember { mutableStateOf(false) }
     var muted by remember { mutableStateOf(false) }
     var audioOnly by remember { mutableStateOf(false) }
     var repeat by remember { mutableStateOf(false) }
@@ -219,6 +232,17 @@ internal fun WatchScreen(
     var sniffRejectedKeys by remember { mutableStateOf(emptySet<Pair<String, Map<String, String>>>()) }
     var sniffedStream by
         remember(source.url, source.headers, attempt) { mutableStateOf<Source?>(null) }
+    var fetchedSkipSegments by remember(tmdbId, seasonNum, episodeNum) { mutableStateOf<List<SkipSegment>>(emptyList()) }
+    var extractedSkipSegments by remember(source.resumeKey) { mutableStateOf<List<SkipSegment>>(emptyList()) }
+    LaunchedEffect(tmdbId, seasonNum, episodeNum) {
+        if (tmdbId.isBlank()) return@LaunchedEffect
+        fetchedSkipSegments = SkipAndSubtitleHelper.fetchIntroSkipSegments(
+            tmdbId = tmdbId,
+            mediaType = if (seasonNum != null) "tv" else "movie",
+            season = seasonNum,
+            episode = episodeNum,
+        )
+    }
     val activeMedia = sniffedStream ?: prepared
     val currentIndex = choices.indexOfFirst { it.link == current?.link }
     val next = if (currentIndex >= 0) choices.getOrNull(currentIndex + 1) else null
@@ -297,8 +321,9 @@ internal fun WatchScreen(
         if (!currentPrepared.type.equals("embed", ignoreCase = true) || !buffering || exhausting || failure.isNotEmpty()) {
             return@LaunchedEffect
         }
-        delay(SOURCE_STALL_TIMEOUT_MS)
-        failLatest("Embed server timed out")
+        val timeout = if (currentPrepared.isHeadlessHiddenEmbed()) HEADLESS_EXTRACT_TIMEOUT_MS else SOURCE_STALL_TIMEOUT_MS
+        delay(timeout)
+        failLatest("Stream server timed out")
     }
     LaunchedEffect(source, attempt) {
         if (!source.isTorrent) return@LaunchedEffect
@@ -591,6 +616,7 @@ internal fun WatchScreen(
                     if (media != null && media.url.isNotBlank())
                         key(source.resumeKey, media.url, media.headers, attempt) {
                         if (isEmbed) {
+                            val headlessHidden = media.isHeadlessHiddenEmbed()
                             DisposableEffect(media.url, media.headers) {
                                 engine = null
                                 playing = true
@@ -599,16 +625,37 @@ internal fun WatchScreen(
                             NativeEmbedPlayer(
                                 url = media.url,
                                 headers = media.headers,
-                                modifier = Modifier.fillMaxSize(),
-                                enableStreamSniff = (source.url to source.headers) !in sniffRejectedKeys,
-                                onLoadingChanged = { buffering = it },
-                                onFullscreenToggle = { wantFull -> fullscreen = wantFull },
+                                modifier = if (headlessHidden) Modifier.size(1.dp).alpha(0f) else Modifier.fillMaxSize(),
+                                enableStreamSniff = headlessHidden || (source.url to source.headers) !in sniffRejectedKeys,
+                                onLoadingChanged = { loading ->
+                                    buffering = if (headlessHidden) true else loading
+                                },
+                                onFullscreenToggle = { wantFull -> if (!headlessHidden) fullscreen = wantFull },
+                                onSkipSegmentsExtracted = { skips ->
+                                    if (skips.isNotEmpty()) extractedSkipSegments = skips
+                                },
                                 onStreamExtracted = { extracted ->
-                                    if ((source.url to source.headers) !in sniffRejectedKeys && sniffedStream == null) {
-                                        sniffedStream = extracted.copy(
+                                    if ((headlessHidden || (source.url to source.headers) !in sniffRejectedKeys) && sniffedStream == null) {
+                                        val prefMatch = if (preferredAudioLang.isNotBlank()) {
+                                            extracted.alternatives.firstOrNull {
+                                                !it.type.equals("embed", true) &&
+                                                    it.effectiveLanguage().contains(preferredAudioLang, ignoreCase = true)
+                                            }
+                                        } else null
+                                        val chosen = prefMatch ?: extracted
+                                        val mergedAlternatives = (
+                                            listOf(chosen) +
+                                                extracted.alternatives +
+                                                source.alternatives.filter { !it.isHeadlessHiddenEmbed() }
+                                            ).distinctBy { it.url to it.headers }
+                                        if (extracted.skipSegments.isNotEmpty()) {
+                                            extractedSkipSegments = extracted.skipSegments
+                                        }
+                                        sniffedStream = chosen.copy(
                                             resumeKey = source.resumeKey,
                                             mediaTitle = source.mediaTitle,
-                                            originalUrl = extracted.url,
+                                            originalUrl = chosen.url,
+                                            alternatives = mergedAlternatives,
                                         )
                                         buffering = true
                                     }
@@ -623,13 +670,12 @@ internal fun WatchScreen(
                                     streamType = media.type,
                                     playbackSpeed = if (boost) 2f else speed,
                                     resizeMode = resize,
-                                    subtitleFontSizeSp = prefs.getFloat("captionSize", 16f),
-                                    subtitleOpacity = prefs.getFloat("captionOpacity", 1f),
-                                    subtitleBottomPadding =
-                                        (prefs.getFloat("captionBottomPadding", 10f) / 240f).coerceIn(
-                                            0f,
-                                            .2f,
-                                        ),
+                                    subtitleFontSizeSp = captionSize,
+                                    subtitleOpacity = captionOpacity,
+                                    subtitleBottomPadding = (captionBottomPadding / 240f).coerceIn(0f, .2f),
+                                    subtitleOffsetMs = subtitleOffsetMs,
+                                    audioBoostGainMb = audioBoostGainMb,
+                                    preferredAudioLanguage = preferredAudioLang,
                                     startPositionMs = pendingSeek,
                                     showController = false,
                                     modifier = if (resize == AspectRatioFrameLayout.RESIZE_MODE_FIT) Modifier.aspectRatio(ratio) else Modifier.fillMaxSize(),
@@ -675,7 +721,12 @@ internal fun WatchScreen(
                             )
                         } else if (isEmbed) {
                             val activeMessage = if (exhausting) "" else message
-                            val effectiveEmbedStatus = exhaustionStatus.ifBlank { if (resolving) status else "" }
+                            val headlessHidden = media?.isHeadlessHiddenEmbed() == true
+                            val effectiveEmbedStatus = exhaustionStatus.ifBlank {
+                                if (resolving) status
+                                else if (headlessHidden) "Loading stream…"
+                                else ""
+                            }
                             if ((buffering || exhausting) && activeMessage.isEmpty()) {
                                 Column(
                                     modifier = Modifier.align(Alignment.Center),
@@ -811,6 +862,13 @@ internal fun WatchScreen(
                                 }
                             }
                         } else {
+                            val combinedSkips = remember(activeMedia?.skipSegments, extractedSkipSegments, fetchedSkipSegments) {
+                                (activeMedia?.skipSegments.orEmpty() + extractedSkipSegments + fetchedSkipSegments)
+                                    .distinctBy { it.type to it.startMs }
+                            }
+                            val activeSkip = remember(combinedSkips, time) {
+                                combinedSkips.firstOrNull { seg -> time in seg.startMs..(seg.endMs - 1500L) }
+                            }
                             VideoOverlay(
                                 player = engine,
                                 playing = playing,
@@ -842,6 +900,12 @@ internal fun WatchScreen(
                                 onClose = ::back,
                                 onFullscreen = { if (portraitStage) motion.settle(0) else fullscreen = !fullscreen },
                                 portraitFullscreen = portraitStage,
+                                source = activeMedia ?: source,
+                                seekStepSec = seekStepSec,
+                                audioBoostGainMb = audioBoostGainMb,
+                                activeSkipSegment = activeSkip,
+                                onSkipIntro = { targetPos -> engine?.seekTo(targetPos) },
+                                showStats = showStats,
                                 onZoom = { zoom ->
                                     resize =
                                         if (zoom) AspectRatioFrameLayout.RESIZE_MODE_ZOOM
@@ -919,13 +983,21 @@ internal fun WatchScreen(
         if (upgraded == null) {
             source
         } else {
-            val nativeItem = upgraded.copy(label = "${source.label} (Native Stream)")
-            val webItem = source.copy(label = "${source.label} (Ad-Free Web UI)")
-            val others = source.alternatives.filterNot {
+            val nativeItem = upgraded.copy(label = upgraded.label.ifBlank { "${source.label} (Direct)" })
+            val includeWebFallback = !source.isHeadlessHiddenEmbed()
+            val others = (upgraded.alternatives + source.alternatives).filterNot {
                 (it.url == source.url && it.headers == source.headers) ||
-                    (it.url == upgraded.url && it.headers == upgraded.headers)
+                    (it.url == upgraded.url && it.headers == upgraded.headers) ||
+                    it.isHeadlessHiddenEmbed()
+            }.distinctBy { it.url to it.headers }
+            val mergedList = buildList {
+                add(nativeItem)
+                if (includeWebFallback) {
+                    add(source.copy(label = "${source.label} (Web Player)"))
+                }
+                addAll(others)
             }
-            upgraded.copy(alternatives = listOf(nativeItem, webItem) + others)
+            upgraded.copy(alternatives = mergedList)
         }
     }
     menu?.let { page ->
@@ -945,15 +1017,24 @@ internal fun WatchScreen(
             select,
             open = { menu = it },
             close = { menu = null },
-            sourceChoice = {
-                if (sniffedStream != null && it.url == source.url && it.headers == source.headers) {
+            sourceChoice = { picked ->
+                if (sniffedStream != null && picked.url == source.url && picked.headers == source.headers && !source.isHeadlessHiddenEmbed()) {
                     sniffRejectedKeys = sniffRejectedKeys + (source.url to source.headers)
                     sniffedStream = null
+                    menu = null
+                } else if (sniffedStream != null && !picked.type.equals("embed", true)) {
+                    engine?.currentPosition?.takeIf { it > 0 }?.let { pendingSeek = it }
+                    sniffedStream = picked.copy(
+                        resumeKey = source.resumeKey,
+                        mediaTitle = source.mediaTitle,
+                        subtitles = picked.subtitles.ifEmpty { sniffedStream?.subtitles.orEmpty() },
+                        alternatives = optionsSource.alternatives,
+                    )
                     menu = null
                 } else {
                     tried.clear()
                     sniffedStream = null
-                    switchTo(it)
+                    switchTo(picked)
                 }
             },
             setSpeed = {
@@ -974,6 +1055,38 @@ internal fun WatchScreen(
             setSleep = {
                 sleepUntil = if (it == 0) 0 else SystemClock.elapsedRealtime() + it * 60_000L
             },
+            audioBoostGainMb = audioBoostGainMb,
+            onSetAudioBoost = { gain ->
+                audioBoostGainMb = gain
+                prefs.edit().putInt("audioBoostGainMb", gain).apply()
+            },
+            seekStepSec = seekStepSec,
+            onSetSeekStep = { sec ->
+                seekStepSec = sec
+                prefs.edit().putInt("seekStepSec", sec).apply()
+            },
+            preferredAudioLang = preferredAudioLang,
+            onSelectPreferredLanguage = { lang ->
+                preferredAudioLang = lang
+                prefs.edit().putString("preferredAudioLang", lang).apply()
+            },
+            subtitleOffsetMs = subtitleOffsetMs,
+            onSetSubtitleOffset = { off -> subtitleOffsetMs = off },
+            captionSize = captionSize,
+            captionOpacity = captionOpacity,
+            captionBottomPadding = captionBottomPadding,
+            onSetCaptionStyle = { s, o, b ->
+                captionSize = s
+                captionOpacity = o
+                captionBottomPadding = b
+                prefs.edit()
+                    .putFloat("captionSize", s)
+                    .putFloat("captionOpacity", o)
+                    .putFloat("captionBottomPadding", b)
+                    .apply()
+            },
+            showStats = showStats,
+            onToggleStats = { showStats = !showStats },
             onOpenCast = { showCastSheet = true },
             palette = palette,
         )

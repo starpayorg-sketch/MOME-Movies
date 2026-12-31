@@ -1260,11 +1260,26 @@ internal fun ProviderWatchScreen(request: ProviderWatchRequest, close: () -> Uni
         } else emptyList()
         if (directSiblings.size > 1) source.copy(alternatives = directSiblings) else source
     }
+    val parsedSeasonNum = remember(selected.group, selected.title, request.type) {
+        val isSeries = request.type.equals("series", true) || request.type.equals("tv", true) || selected.type.equals("series", true)
+        if (!isSeries) null
+        else Regex("""(?i)\b(?:season|s)\s*0*(\d+)\b""").find("${selected.group} ${selected.title}")
+            ?.groupValues?.getOrNull(1)?.toIntOrNull() ?: 1
+    }
+    val parsedEpisodeNum = remember(selected.title, parsedSeasonNum, choices, selected.link) {
+        if (parsedSeasonNum == null) null
+        else extractEpisodeNumber(selected.title)
+            ?: (choices.indexOfFirst { it.link == selected.link }.takeIf { it >= 0 }?.plus(1))
+            ?: 1
+    }
     WatchScreen(source = resolvedWatchSource, close = close, changeSource = { source = it }, status = status,
         resolving = resolving, retryExtraction = { retry++ }, title = item.title,
         provider = activeProviderLabel, art = item.image, synopsis = synopsis,
         saved = saved, onSave = { request.save(); saved = !saved }, choices = choices,
         current = selected, select = { selected = it },
+        tmdbId = effectiveTmdb,
+        seasonNum = parsedSeasonNum,
+        episodeNum = parsedEpisodeNum,
         loadRelated = if (choices.size <= 1) suspend {
             val catalog = manager.getCatalog(provider).firstOrNull()
             manager.getPosts(provider, catalog?.text("filter").orEmpty())

@@ -8,12 +8,20 @@ import android.webkit.WebView
 import androidx.webkit.ScriptHandler
 import androidx.webkit.WebViewCompat
 import androidx.webkit.WebViewFeature
+import android.webkit.JavascriptInterface
+import dev.mome.nativeapp.SkipAndSubtitleHelper
+import dev.mome.nativeapp.SkipSegment
 import dev.mome.nativeapp.Source
+import dev.mome.nativeapp.SourceSubtitle
+import dev.mome.nativeapp.parseLanguageFromText
+import dev.mome.nativeapp.parseQualityFromText
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import okhttp3.Dns
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import org.json.JSONArray
+import org.json.JSONObject
 import java.io.ByteArrayInputStream
 import java.net.InetAddress
 import java.net.Proxy
@@ -349,7 +357,8 @@ internal object EmbedAdShield {
     }
 
     /**
-     * Picks likely direct stream manifests or progressive videos from non-ad WebView traffic.
+     * Picks likely direct stream manifests or progressive videos from non-ad WebView traffic,
+     * including extensionless proxy HLS endpoints, Play4u /range/ manifests, and CloudFront video loads.
      */
     fun extractMediaCandidate(request: WebResourceRequest, embedUrl: String): SniffedStreamCandidate? {
         if (request.isForMainFrame) return null
@@ -362,12 +371,25 @@ internal object EmbedAdShield {
         if (isBlockedUrl(urlLower) || STREAM_IGNORE_MEDIA_REGEX.containsMatchIn(urlLower)) return null
 
         val pathLower = uri.encodedPath.orEmpty().lowercase(Locale.US)
+        val queryLower = uri.encodedQuery.orEmpty().lowercase(Locale.US)
+        val dest = headerValue(request.requestHeaders, "Sec-Fetch-Dest").lowercase(Locale.US)
+
+        // Never probe individual HLS/DASH media segments (.ts / .m4s / .aac / .vtt); capture manifests or full files
+        if (pathLower.endsWith(".ts") || pathLower.endsWith(".m4s") || pathLower.endsWith(".vtt") || pathLower.endsWith(".srt")) {
+            return null
+        }
+
         val kindHint = when {
-            pathLower.endsWith(".m3u8") || Regex("""[?&][^=]+=[^&]*\.m3u8""", RegexOption.IGNORE_CASE).containsMatchIn(urlLower) -> "hls"
+            pathLower.endsWith(".m3u8") ||
+                pathLower.contains("/api/proxy/hls") ||
+                Regex("""[?&][^=]+=[^&]*\.m3u8""", RegexOption.IGNORE_CASE).containsMatchIn(urlLower) -> "hls"
             pathLower.endsWith(".mpd") -> "dash"
             pathLower.endsWith(".mp4") || pathLower.endsWith(".m4v") -> "mp4"
             pathLower.endsWith(".mkv") -> "mkv"
             pathLower.endsWith(".webm") -> "webm"
+            dest == "video" -> "video"
+            pathLower.startsWith("/range/") && !urlLower.contains(".ts") && !urlLower.contains(".m4s") -> "hls"
+            ("mime=video" in queryLower || "videoplayback" in pathLower || "mb.vidrift.net" in uri.host.orEmpty().lowercase(Locale.US)) -> "video"
             else -> return null
         }
 
@@ -385,28 +407,44 @@ internal object EmbedAdShield {
     }
 
     /**
-     * Verifies via OkHttp (using the WebView's captured headers & cookies) that the stream plays cleanly
-     * outside Chromium and is not a short pre-roll ad or obfuscated fake-extension HLS playlist.
+     * Verifies via OkHttp (trying captured headers first, then referrer-less CDN mode if rejected)
+     * that the stream plays cleanly outside Chromium and is not a short pre-roll ad.
      */
     suspend fun verifyPlayableStream(candidate: SniffedStreamCandidate): Source? = withContext(Dispatchers.IO) {
-        val reqBuilder = Request.Builder().url(candidate.url)
-        candidate.headers.forEach { (k, v) -> if (v.isNotBlank()) reqBuilder.header(k, v) }
-        if (candidate.kindHint !in setOf("hls", "dash")) {
+        probeSingleAttempt(candidate.url, candidate.headers, candidate.kindHint)
+            ?: if ("Referer" in candidate.headers || "Origin" in candidate.headers) {
+                val stripped = candidate.headers.filterKeys {
+                    !it.equals("Referer", true) && !it.equals("Origin", true)
+                }
+                probeSingleAttempt(candidate.url, stripped, candidate.kindHint)
+            } else {
+                null
+            }
+    }
+
+    private fun probeSingleAttempt(
+        url: String,
+        headers: Map<String, String>,
+        kindHint: String,
+    ): Source? {
+        val reqBuilder = Request.Builder().url(url)
+        headers.forEach { (k, v) -> if (v.isNotBlank()) reqBuilder.header(k, v) }
+        if (kindHint !in setOf("hls", "dash")) {
             reqBuilder.header("Range", "bytes=0-65535")
         }
         val req = reqBuilder.get().build()
 
-        runCatching {
+        return runCatching {
             probeClient.newCall(req).execute().use { resp ->
                 if (!resp.isSuccessful) return@use null
                 val finalUrl = resp.request.url.toString()
                 val contentType = resp.header("Content-Type").orEmpty().lowercase(Locale.US)
                 val body = resp.body ?: return@use null
-                val finalHeaders = candidate.headers.toMutableMap()
+                val finalHeaders = headers.toMutableMap()
                 val finalCookie = runCatching { CookieManager.getInstance().getCookie(finalUrl) }.getOrNull().orEmpty().trim()
                 if (finalCookie.isNotBlank()) finalHeaders["Cookie"] = finalCookie
 
-                if (candidate.kindHint == "hls" || contentType.contains("mpegurl")) {
+                if (kindHint == "hls" || contentType.contains("mpegurl") || contentType.contains("x-mpegurl")) {
                     val text = readPrefixUtf8(body.byteStream(), 32 * 1024)
                     if (!text.trimStart().startsWith("#EXTM3U")) return@use null
                     val lines = text.lineSequence().map { it.trim() }.toList()
@@ -420,18 +458,18 @@ internal object EmbedAdShield {
                         if (fakeSegmentCount >= 2) return@use null
                     }
                     return@use Source(
-                        label = "Native HLS Stream",
+                        label = "Direct HLS Stream",
                         url = finalUrl,
                         headers = finalHeaders,
                         type = "hls",
                     )
                 }
 
-                if (candidate.kindHint == "dash" || contentType.contains("dash+xml")) {
+                if (kindHint == "dash" || contentType.contains("dash+xml")) {
                     val text = readPrefixUtf8(body.byteStream(), 16 * 1024)
                     if (!text.contains("<MPD", ignoreCase = true)) return@use null
                     return@use Source(
-                        label = "Native DASH Stream",
+                        label = "Direct DASH Stream",
                         url = finalUrl,
                         headers = finalHeaders,
                         type = "dash",
@@ -446,14 +484,159 @@ internal object EmbedAdShield {
                     ?: -1L
                 if (totalBytes in 0 until MIN_PROGRESSIVE_MEDIA_BYTES) return@use null
 
+                val normalizedKind = when {
+                    kindHint in setOf("mp4", "mkv", "webm") -> kindHint
+                    contentType.contains("webm") -> "webm"
+                    contentType.contains("matroska") -> "mkv"
+                    else -> "mp4"
+                }
                 Source(
-                    label = "Native Video Stream",
+                    label = "Direct Video Stream",
                     url = finalUrl,
                     headers = finalHeaders,
-                    type = candidate.kindHint,
+                    type = normalizedKind,
                 )
             }
         }.getOrNull()
+    }
+
+    /**
+     * Parses a structured stream/subtitle/skip bundle sent by the page's JS bridge and verifies
+     * the primary stream while preserving all dubbed language variants, servers, subtitles, and skips.
+     */
+    suspend fun processBridgePayload(
+        rawJson: String,
+        embedUrl: String,
+    ): Pair<Source?, List<SkipSegment>> = withContext(Dispatchers.IO) {
+        val obj = runCatching { JSONObject(rawJson) }.getOrNull() ?: return@withContext (null to emptyList())
+        val skipObj = obj.optJSONObject("skip")
+        val skipList = skipObj?.let { SkipAndSubtitleHelper.parseSkipJson(it) }.orEmpty()
+
+        val frameRef = obj.optString("pageUrl").takeIf { it.startsWith("http") } ?: embedUrl
+        val cookie = runCatching { CookieManager.getInstance().getCookie(frameRef) }.getOrNull().orEmpty().trim()
+        val defaultHeaders = linkedMapOf<String, String>("User-Agent" to WEB_USER_AGENT).apply {
+            put("Referer", frameRef)
+            runCatching {
+                val u = Uri.parse(frameRef)
+                if (!u.scheme.isNullOrBlank() && !u.host.isNullOrBlank()) {
+                    put("Origin", "${u.scheme}://${u.host}")
+                }
+            }
+            if (cookie.isNotBlank()) put("Cookie", cookie)
+        }
+
+        val subtitles = buildList {
+            val arr = obj.optJSONArray("subtitles") ?: return@buildList
+            val seen = HashSet<String>()
+            for (i in 0 until arr.length()) {
+                val sObj = arr.optJSONObject(i) ?: continue
+                val subUrl = resolveAbsoluteUrl(
+                    sObj.optString("url").ifBlank { sObj.optString("file") }.ifBlank { sObj.optString("src") },
+                    frameRef,
+                )
+                if (subUrl.isBlank() || !seen.add(subUrl) || isBlockedUrl(subUrl)) continue
+                val rawLabel = sObj.optString("label").ifBlank { sObj.optString("name") }.ifBlank { sObj.optString("lang") }.ifBlank { "Subtitle ${i + 1}" }
+                val lang = sObj.optString("lang").ifBlank { parseLanguageFromText(rawLabel) }
+                val mime = if (subUrl.substringBefore('?').endsWith(".srt", true)) "application/x-subrip" else "text/vtt"
+                add(SourceSubtitle(title = rawLabel.trim(), language = lang.trim(), mimeType = mime, url = subUrl))
+            }
+        }
+
+        val streamArr = obj.optJSONArray("streams") ?: return@withContext (null to skipList)
+        val rawEntries = mutableListOf<Source>()
+        val seenUrls = HashSet<String>()
+        for (i in 0 until streamArr.length()) {
+            val item = streamArr.optJSONObject(i) ?: continue
+            val resolvedUrl = resolveAbsoluteUrl(
+                item.optString("url").ifBlank { item.optString("file") }.ifBlank { item.optString("src") },
+                frameRef,
+            )
+            if (resolvedUrl.isBlank() || resolvedUrl.startsWith("blob:") || isBlockedUrl(resolvedUrl) || STREAM_IGNORE_MEDIA_REGEX.containsMatchIn(resolvedUrl)) {
+                continue
+            }
+            val rawLabel = item.optString("label").ifBlank { item.optString("name") }.ifBlank { "Stream ${i + 1}" }.trim()
+            val providerTag = item.optString("provider").trim()
+            val qualityStr = item.optString("quality").ifBlank { parseQualityFromText(rawLabel) }
+            val langStr = item.optString("language").ifBlank { item.optString("lang") }.ifBlank { parseLanguageFromText(rawLabel) }
+            val kind = item.optString("type").lowercase(Locale.US).let { t ->
+                when {
+                    t.contains("hls") || resolvedUrl.contains(".m3u8", true) || resolvedUrl.contains("/api/proxy/hls", true) -> "hls"
+                    t.contains("dash") || resolvedUrl.contains(".mpd", true) -> "dash"
+                    resolvedUrl.substringBefore('?').endsWith(".mkv", true) -> "mkv"
+                    resolvedUrl.substringBefore('?').endsWith(".webm", true) -> "webm"
+                    resolvedUrl.substringBefore('?').endsWith(".mp4", true) -> "mp4"
+                    else -> "video"
+                }
+            }
+            val refererPolicy = item.optString("referrerPolicy").lowercase(Locale.US)
+            val hostLower = runCatching { Uri.parse(resolvedUrl).host.orEmpty().lowercase(Locale.US) }.getOrDefault("")
+            val streamHeaders = if (refererPolicy == "no-referrer" || "mb.vidrift.net" in hostLower) {
+                mapOf("User-Agent" to WEB_USER_AGENT)
+            } else {
+                defaultHeaders
+            }
+            if (!seenUrls.add(resolvedUrl)) continue
+            val displayLabel = buildString {
+                if (langStr.isNotBlank()) append(langStr)
+                else append(rawLabel)
+                if (qualityStr.isNotBlank() && qualityStr !in rawLabel) {
+                    if (isNotEmpty()) append(" · ")
+                    append(qualityStr)
+                }
+                if (providerTag.isNotBlank() && providerTag.lowercase(Locale.US) !in toString().lowercase(Locale.US)) {
+                    append(" · ")
+                    append(providerTag.replaceFirstChar { it.uppercase(Locale.US) })
+                }
+            }.ifBlank { "Stream ${i + 1}" }
+            rawEntries += Source(
+                label = displayLabel,
+                url = resolvedUrl,
+                headers = streamHeaders,
+                subtitles = subtitles,
+                type = kind,
+                language = langStr,
+                qualityTag = qualityStr,
+                skipSegments = skipList,
+            )
+        }
+
+        if (rawEntries.isEmpty()) return@withContext (null to skipList)
+
+        var primaryVerified: Source? = null
+        val verifiedAlternatives = mutableListOf<Source>()
+        for (entry in rawEntries.take(8)) {
+            val verified = verifyPlayableStream(SniffedStreamCandidate(entry.url, entry.headers, entry.type))
+            if (verified != null) {
+                val enriched = verified.copy(
+                    label = entry.label,
+                    subtitles = subtitles,
+                    language = entry.language,
+                    qualityTag = entry.qualityTag,
+                    skipSegments = skipList,
+                )
+                if (primaryVerified == null) primaryVerified = enriched
+                verifiedAlternatives += enriched
+            } else if (verifiedAlternatives.isNotEmpty() || rawEntries.size > 1) {
+                // Keep lazy unprobed siblings (other dubbed languages) so user can pick them from Language menu
+                verifiedAlternatives += entry
+            }
+        }
+        val winner = primaryVerified ?: return@withContext (null to skipList)
+        val mergedAlts = (verifiedAlternatives + rawEntries.drop(8))
+            .distinctBy { it.url to it.label }
+        return@withContext (winner.copy(alternatives = mergedAlts) to skipList)
+    }
+
+    private fun resolveAbsoluteUrl(raw: String, baseUrl: String): String {
+        val trimmed = raw.trim()
+        if (trimmed.isBlank()) return ""
+        return runCatching {
+            when {
+                trimmed.startsWith("http://", true) || trimmed.startsWith("https://", true) -> trimmed
+                trimmed.startsWith("//") -> "https:$trimmed"
+                else -> java.net.URI(baseUrl).resolve(trimmed).toString()
+            }
+        }.getOrDefault("")
     }
 
     private fun parseContentRangeTotal(header: String?): Long? {
@@ -720,13 +903,208 @@ internal object EmbedAdShield {
     mo.observe(document.documentElement, { childList: true, subtree: true, attributes: true, attributeFilter: ['style', 'class', 'src', 'href'] });
   } catch (_) {}
 
+  var sentBridgeKeys = {};
+  function emitBridge(payload){
+    try {
+      var bridge = window.SadifyStreamBridge;
+      if (!bridge || typeof bridge.post !== 'function') return;
+      payload.pageUrl = String(location.href || '');
+      var json = JSON.stringify(payload);
+      if (json.length > 180000) return;
+      var key = json.slice(0, 260) + ':' + json.length;
+      if (sentBridgeKeys[key]) return;
+      sentBridgeKeys[key] = 1;
+      bridge.post(json);
+    } catch (_) {}
+  }
+
+  function looksLikeMediaUrl(raw){
+    if (!raw || typeof raw !== 'string') return false;
+    var s = raw.trim().toLowerCase();
+    if (!s || s.indexOf('blob:') === 0 || s.indexOf('data:') === 0) return false;
+    if (AD_HOST_RE.test(s) || AD_URL_RE.test(s)) return false;
+    if (/\.(ts|m4s|vtt|srt|png|jpe?g|gif|webp|css|js)(?:[?#]|$)/i.test(s)) return false;
+    return /\.(m3u8|mpd|mp4|m4v|mkv|webm)(?:[?#]|$)|\/api\/proxy\/hls|\/range\/|mime=video|videoplayback/i.test(s);
+  }
+
+  function inspectJsonStreamPayload(data, reqUrl){
+    try {
+      if (!data || typeof data !== 'object') return;
+      var uLower = String(reqUrl || '').toLowerCase();
+      if (uLower.indexOf('theintrodb.org') >= 0 || data.intro || data.recap || data.credits) {
+        emitBridge({ skip: data });
+      }
+      var list = Array.isArray(data.streams) ? data.streams
+        : Array.isArray(data.sources) ? data.sources
+        : Array.isArray(data.playlist) ? data.playlist
+        : (data.file || data.url || data.streamUrl) ? [data] : null;
+      var subs = Array.isArray(data.subtitles) ? data.subtitles
+        : Array.isArray(data.tracks) ? data.tracks : [];
+      if (list && list.length) {
+        var normStreams = [];
+        for (var i = 0; i < Math.min(list.length, 32); i++) {
+          var it = list[i];
+          if (!it || typeof it !== 'object') continue;
+          var u = it.url || it.file || it.src || it.streamUrl || '';
+          if (u && typeof u === 'string' && u.indexOf('blob:') !== 0) {
+            normStreams.push({
+              url: String(u),
+              label: String(it.label || it.name || it.title || ''),
+              quality: String(it.quality || ''),
+              provider: String(it.provider || it.server || ''),
+              type: String(it.type || ''),
+              language: String(it.language || it.lang || ''),
+              referrerPolicy: String(it.referrerPolicy || '')
+            });
+          }
+        }
+        var normSubs = [];
+        for (var j = 0; j < Math.min(subs.length, 32); j++) {
+          var sb = subs[j];
+          if (!sb || typeof sb !== 'object') continue;
+          var su = sb.url || sb.file || sb.src || '';
+          if (su && typeof su === 'string') {
+            normSubs.push({
+              url: String(su),
+              label: String(sb.label || sb.name || sb.lang || ''),
+              lang: String(sb.lang || sb.language || '')
+            });
+          }
+        }
+        if (normStreams.length) {
+          emitBridge({ streams: normStreams, subtitles: normSubs });
+        }
+      }
+    } catch (_) {}
+  }
+
+  try {
+    var origFetch = window.fetch;
+    if (typeof origFetch === 'function') {
+      window.fetch = function(input, init){
+        var reqUrl = typeof input === 'string' ? input : (input && input.url) || '';
+        if (looksLikeMediaUrl(reqUrl)) {
+          emitBridge({ streams: [{ url: reqUrl, label: 'Direct Stream' }] });
+        }
+        return origFetch.apply(this, arguments).then(function(res){
+          try {
+            var rUrl = (res && res.url) || reqUrl || '';
+            var ct = (res && res.headers && res.headers.get && res.headers.get('content-type')) || '';
+            if (ct.indexOf('json') >= 0 || /\/api\/source|theintrodb|aniskip|sources|stream/i.test(rUrl)) {
+              res.clone().json().then(function(j){ inspectJsonStreamPayload(j, rUrl); }).catch(function(){});
+            } else if (/mpegurl|video\//i.test(ct) && looksLikeMediaUrl(rUrl)) {
+              emitBridge({ streams: [{ url: rUrl, label: 'Direct Stream', type: ct.indexOf('mpegurl') >= 0 ? 'hls' : 'mp4' }] });
+            }
+          } catch (_) {}
+          return res;
+        });
+      };
+    }
+  } catch (_) {}
+
+  try {
+    var origXhrOpen = XMLHttpRequest.prototype.open;
+    var origXhrSend = XMLHttpRequest.prototype.send;
+    XMLHttpRequest.prototype.open = function(m, url){
+      try { this.__sadifyUrl = String(url || ''); } catch (_) {}
+      return origXhrOpen.apply(this, arguments);
+    };
+    XMLHttpRequest.prototype.send = function(){
+      var xhr = this;
+      try {
+        xhr.addEventListener('load', function(){
+          try {
+            var u = xhr.responseURL || xhr.__sadifyUrl || '';
+            var ct = (xhr.getResponseHeader && xhr.getResponseHeader('content-type')) || '';
+            if (typeof xhr.responseText === 'string' && (ct.indexOf('json') >= 0 || /\/api\/source|theintrodb|sources|stream/i.test(u))) {
+              inspectJsonStreamPayload(JSON.parse(xhr.responseText), u);
+            } else if (looksLikeMediaUrl(u)) {
+              emitBridge({ streams: [{ url: u, label: 'Direct Stream' }] });
+            }
+          } catch (_) {}
+        });
+      } catch (_) {}
+      return origXhrSend.apply(this, arguments);
+    };
+  } catch (_) {}
+
+  try {
+    var mediaDesc = Object.getOwnPropertyDescriptor(HTMLMediaElement.prototype, 'src');
+    if (mediaDesc && mediaDesc.set) {
+      Object.defineProperty(HTMLMediaElement.prototype, 'src', {
+        configurable: true,
+        enumerable: mediaDesc.enumerable,
+        get: mediaDesc.get,
+        set: function(val){
+          try {
+            if (looksLikeMediaUrl(String(val || ''))) {
+              emitBridge({ streams: [{ url: String(val), label: 'Direct Media' }] });
+            }
+          } catch (_) {}
+          return mediaDesc.set.apply(this, arguments);
+        }
+      });
+    }
+  } catch (_) {}
+
+  var hlsHooked = false;
+  function hookHlsProto(HlsCtor){
+    try {
+      if (!hlsHooked && HlsCtor && HlsCtor.prototype && HlsCtor.prototype.loadSource) {
+        hlsHooked = true;
+        var origLoad = HlsCtor.prototype.loadSource;
+        HlsCtor.prototype.loadSource = function(srcUrl){
+          try {
+            if (srcUrl && typeof srcUrl === 'string' && srcUrl.indexOf('blob:') !== 0) {
+              emitBridge({ streams: [{ url: srcUrl, label: 'Direct HLS', type: 'hls' }] });
+            }
+          } catch (_) {}
+          return origLoad.apply(this, arguments);
+        };
+      }
+    } catch (_) {}
+  }
+
+  function tryHookHlsAndBakedMeta(){
+    try {
+      hookHlsProto(window.Hls);
+      var em = window.embedMeta;
+      if (em && typeof em === 'object') {
+        var baked = [];
+        if (Array.isArray(em.orionStreams)) baked = baked.concat(em.orionStreams);
+        if (em.bigbangUrl) baked.push({ url: em.bigbangUrl, label: 'BigBang', provider: 'bigbang', type: 'hls' });
+        var subs = Array.isArray(em.bigbangSubtitles) ? em.bigbangSubtitles : [];
+        if (baked.length) inspectJsonStreamPayload({ streams: baked, subtitles: subs }, location.href);
+      }
+    } catch (_) {}
+  }
+
+  try {
+    if (window.Hls) {
+      hookHlsProto(window.Hls);
+    } else if (!Object.getOwnPropertyDescriptor(window, 'Hls')) {
+      var _hlsVal;
+      Object.defineProperty(window, 'Hls', {
+        configurable: true,
+        enumerable: true,
+        get: function(){ return _hlsVal; },
+        set: function(v){
+          _hlsVal = v;
+          hookHlsProto(v);
+        }
+      });
+    }
+  } catch (_) {}
+
   if (document.readyState === 'loading') {
     document.addEventListener('DOMContentLoaded', scheduleSweep, { once: true });
   } else {
     scheduleSweep();
   }
-  setTimeout(scheduleSweep, 350);
-  setTimeout(scheduleSweep, 1200);
+  tryHookHlsAndBakedMeta();
+  setTimeout(function(){ scheduleSweep(); tryHookHlsAndBakedMeta(); }, 250);
+  setTimeout(function(){ scheduleSweep(); tryHookHlsAndBakedMeta(); }, 950);
+  setTimeout(tryHookHlsAndBakedMeta, 2200);
 })();
 """
 }

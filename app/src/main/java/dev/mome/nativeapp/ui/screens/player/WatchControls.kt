@@ -52,6 +52,11 @@ import androidx.media3.common.TrackSelectionParameters
 import androidx.media3.common.Tracks
 import androidx.media3.ui.AspectRatioFrameLayout
 import dev.mome.nativeapp.R
+import dev.mome.nativeapp.SkipSegment
+import dev.mome.nativeapp.Source
+import dev.mome.nativeapp.effectiveLanguage
+import dev.mome.nativeapp.effectiveQuality
+import dev.mome.nativeapp.languageDisplayName
 import kotlinx.coroutines.delay
 import kotlin.math.roundToInt
 
@@ -335,6 +340,12 @@ internal fun VideoOverlay(
     onZoom: (Boolean) -> Unit = {},
     onLockChanged: (Boolean) -> Unit = {},
     portraitFullscreen: Boolean = false,
+    source: Source? = null,
+    seekStepSec: Int = 10,
+    audioBoostGainMb: Int = 0,
+    activeSkipSegment: SkipSegment? = null,
+    onSkipIntro: (Long) -> Unit = {},
+    showStats: Boolean = false,
 ) {
     val isPortrait = LocalConfiguration.current.orientation == Configuration.ORIENTATION_PORTRAIT
     var visible by remember(player) { mutableStateOf(true) }
@@ -376,25 +387,16 @@ internal fun VideoOverlay(
             val fmt = selectedGroup.getTrackFormat(idx)
             val lang = fmt.language?.trim().orEmpty()
             if (lang.isNotEmpty() && !lang.equals("und", true)) {
-                return when (lang.lowercase()) {
-                    "eng" -> "En"
-                    "jpn" -> "Ja"
-                    "spa" -> "Es"
-                    "fra", "fre" -> "Fr"
-                    "deu", "ger" -> "De"
-                    "hin" -> "Hi"
-                    "kor" -> "Ko"
-                    "zho", "chi" -> "Zh"
-                    else -> lang.take(2).replaceFirstChar { it.uppercase() }
-                }
+                return languageDisplayName(lang).take(9)
             }
             val lbl = fmt.label?.trim().orEmpty()
-            if (lbl.isNotEmpty()) return lbl.take(8)
+            if (lbl.isNotEmpty()) return lbl.take(9)
         }
         return fallback
     }
 
-    val audioLabel = remember(tracks, trackParams) { shortTrackLabel(C.TRACK_TYPE_AUDIO, "Auto") }
+    val dubFallback = source?.effectiveLanguage().orEmpty().ifBlank { "Audio" }
+    val audioLabel = remember(tracks, trackParams, dubFallback) { shortTrackLabel(C.TRACK_TYPE_AUDIO, dubFallback) }
     val captionLabel = remember(tracks, trackParams) { shortTrackLabel(C.TRACK_TYPE_TEXT, "Off") }
     val speedText = if (speed % 1f == 0f) "${speed.toInt()}.0x" else "${speed}x"
     val resizeText = when (resize) {
@@ -402,7 +404,15 @@ internal fun VideoOverlay(
         AspectRatioFrameLayout.RESIZE_MODE_FILL -> "Fill"
         else -> "Fit"
     }
-    val qualityText = player?.videoSize?.height?.takeIf { it > 0 }?.let { "${it}p" } ?: "Auto"
+    val qualityText = player?.videoSize?.height?.takeIf { it > 0 }?.let { "${it}p" }
+        ?: source?.effectiveQuality()?.takeIf(String::isNotBlank)
+        ?: "Auto"
+    val boostText = when {
+        audioBoostGainMb >= 1600 -> "Boost 3×"
+        audioBoostGainMb >= 1000 -> "Boost 2×"
+        audioBoostGainMb >= 400 -> "Boost 1.5×"
+        else -> "Boost"
+    }
 
     fun touched() {
         touch++
@@ -445,14 +455,16 @@ internal fun VideoOverlay(
                     },
                     onDoubleTap = { point ->
                         if (!isLocked && player?.isCurrentMediaItemSeekable == true) {
-                            val step = if (point.x < size.width / 2) -10000L else 10000L
+                            val stepSec = seekStepSec.coerceIn(5, 60)
+                            val delta = stepSec * 1000L
+                            val step = if (point.x < size.width / 2) -delta else delta
                             player.seekTo(
                                 (player.currentPosition + step).coerceIn(
                                     0,
                                     player.duration.coerceAtLeast(0),
                                 )
                             )
-                            seekFeedback = if (step < 0) "−10 s" else "+10 s"
+                            seekFeedback = if (step < 0) "−$stepSec s" else "+$stepSec s"
                             touch++
                         }
                     },
@@ -619,25 +631,19 @@ internal fun VideoOverlay(
                         WatchIcon(R.drawable.expand_more, "Close player", 36, click = onClose)
                         Spacer(Modifier.weight(1f))
                         if (player != null) {
-                            WatchIcon(
-                                R.drawable.watch_headphones,
-                                if (audioOnly) "Restore video" else "Audio only",
-                                36,
-                                click = onAudioOnly,
-                            )
-                            ToolPill("${speed}×", "Playback speed") {
+                            BlackGlassDrawablePill(R.drawable.ic_settings_content_language, audioLabel, "Language & audio") {
                                 touched()
-                                onMenu(WatchMenu.SPEED)
+                                onMenu(WatchMenu.AUDIO)
                             }
                             WatchIcon(R.drawable.settings_captions, "Captions", 36) {
                                 touched()
                                 onMenu(WatchMenu.CAPTIONS)
                             }
-                            ToolPill(
-                                if (player.videoSize.height > 0) "${player.videoSize.height}p"
-                                else "Auto",
-                                "Video quality",
-                            ) {
+                            ToolPill(speedText, "Playback speed") {
+                                touched()
+                                onMenu(WatchMenu.SPEED)
+                            }
+                            ToolPill(qualityText, "Video quality") {
                                 touched()
                                 onMenu(WatchMenu.QUALITY)
                             }
@@ -834,7 +840,7 @@ internal fun VideoOverlay(
                                 verticalAlignment = Alignment.CenterVertically,
                             ) {
                                 if (player != null) {
-                                    BlackGlassDrawablePill(R.drawable.graphic_eq, audioLabel, "Audio track") {
+                                    BlackGlassDrawablePill(R.drawable.ic_settings_content_language, audioLabel, "Language & audio") {
                                         touched()
                                         onMenu(WatchMenu.AUDIO)
                                     }
@@ -842,9 +848,19 @@ internal fun VideoOverlay(
                                         touched()
                                         onMenu(WatchMenu.CAPTIONS)
                                     }
+                                    BlackGlassDrawablePill(R.drawable.ic_settings_equalizer, boostText, "Dialogue boost") {
+                                        touched()
+                                        onMenu(WatchMenu.AUDIO_BOOST)
+                                    }
                                     BlackGlassVectorPill("speed", speedText, "Playback speed") {
                                         touched()
                                         onMenu(WatchMenu.SPEED)
+                                    }
+                                    if (source != null && source.alternatives.size > 1) {
+                                        BlackGlassDrawablePill(R.drawable.provider_sources, "Servers", "Stream servers") {
+                                            touched()
+                                            onMenu(WatchMenu.SOURCES)
+                                        }
                                     }
                                     if (canPip) {
                                         BlackGlassDrawablePill(R.drawable.watch_pip, "PiP", "Picture-in-picture") {
@@ -958,6 +974,51 @@ internal fun VideoOverlay(
                 Modifier.size(32.dp).align(Alignment.Center),
                 color = Color.White,
             )
+
+        if (!locked && activeSkipSegment != null && error.isEmpty()) {
+            Box(
+                modifier = Modifier
+                    .align(Alignment.BottomEnd)
+                    .then(
+                        if (fullscreen) Modifier.padding(end = 20.dp, bottom = if (visible) 114.dp else 28.dp)
+                        else Modifier.padding(end = 14.dp, bottom = if (visible) 52.dp else 22.dp)
+                    ),
+            ) {
+                BlackGlassDrawablePill(
+                    icon = R.drawable.flow_next,
+                    text = "Skip ${activeSkipSegment.type}",
+                    label = "Skip ${activeSkipSegment.type}",
+                ) {
+                    onSkipIntro(activeSkipSegment.endMs)
+                    touched()
+                }
+            }
+        }
+
+        if (!locked && showStats && player != null) {
+            val exo = player as? androidx.media3.exoplayer.ExoPlayer
+            val vid = exo?.videoFormat
+            val aud = exo?.audioFormat
+            val bufSec = ((buffered - position).coerceAtLeast(0L) / 1000L)
+            Column(
+                modifier = Modifier
+                    .align(Alignment.TopStart)
+                    .padding(start = 16.dp, top = if (fullscreen) 72.dp else 50.dp)
+                    .clip(RoundedCornerShape(12.dp))
+                    .background(Color.Black.copy(alpha = 0.72f))
+                    .border(0.5.dp, Color.White.copy(alpha = 0.16f), RoundedCornerShape(12.dp))
+                    .padding(horizontal = 12.dp, vertical = 8.dp),
+                verticalArrangement = Arrangement.spacedBy(2.dp),
+            ) {
+                val resLine = if (vid != null && vid.height > 0) "${vid.width}×${vid.height}" else qualityText
+                val vCodec = vid?.codecs ?: vid?.sampleMimeType ?: "—"
+                val aCodec = "${aud?.language ?: audioLabel} · ${aud?.channelCount ?: 0}ch (${aud?.codecs ?: "—"})"
+                val kbps = if ((vid?.bitrate ?: 0) > 0) " · ${"%.1f".format(vid!!.bitrate / 1_000_000f)} Mbps" else ""
+                Text("Video: $resLine$kbps · $vCodec", color = Color.White, fontSize = 11.sp)
+                Text("Audio: $aCodec", color = Color.White.copy(alpha = 0.85f), fontSize = 11.sp)
+                Text("Buffer: ${bufSec}s · Speed: ${speed}× · $boostText", color = Color.White.copy(alpha = 0.75f), fontSize = 11.sp)
+            }
+        }
 
         val hint =
             when {

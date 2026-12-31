@@ -1,6 +1,7 @@
 package dev.mome.nativeapp.ui.screens
 
 import android.annotation.SuppressLint
+import android.media.audiofx.LoudnessEnhancer
 import android.net.Uri
 import android.graphics.Bitmap
 import android.os.Handler
@@ -11,6 +12,7 @@ import android.view.TextureView
 import android.view.LayoutInflater
 import android.view.View
 import android.view.ViewGroup
+import android.webkit.JavascriptInterface
 import android.webkit.WebChromeClient
 import android.webkit.WebResourceError
 import android.webkit.WebResourceRequest
@@ -27,7 +29,11 @@ import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.webkit.ScriptHandler
 import dev.mome.nativeapp.R
+import dev.mome.nativeapp.SkipAndSubtitleHelper
+import dev.mome.nativeapp.SkipSegment
 import dev.mome.nativeapp.Source
+import dev.mome.nativeapp.SourceSubtitle
+import dev.mome.nativeapp.languageToIsoCodes
 import androidx.compose.runtime.*
 import androidx.compose.ui.graphics.Color
 import kotlinx.coroutines.CoroutineScope
@@ -70,7 +76,7 @@ import java.util.concurrent.atomic.AtomicReference
 internal fun NativeStreamPlayer(
     url: String,
     headers: Map<String, String> = emptyMap(),
-    subtitles: List<dev.mome.nativeapp.SourceSubtitle> = emptyList(),
+    subtitles: List<SourceSubtitle> = emptyList(),
     streamType: String = "",
     externalPlayer: Player? = null,
     startPositionMs: Long = 0,
@@ -80,6 +86,9 @@ internal fun NativeStreamPlayer(
     subtitleFontSizeSp: Float = 20f,
     subtitleOpacity: Float = 1f,
     subtitleBottomPadding: Float = 0.05f,
+    subtitleOffsetMs: Long = 0L,
+    audioBoostGainMb: Int = 0,
+    preferredAudioLanguage: String = "",
     showController: Boolean = true,
     modifier: Modifier = Modifier,
     onPlayerReady: (Player?) -> Unit = {},
@@ -97,6 +106,34 @@ internal fun NativeStreamPlayer(
     val normalizedHeaders = remember(headers) { headers.toMap() }
     val subtitleTracks = remember(subtitles) { subtitles.toList() }
     val requestedResizeMode = resizeMode
+
+    fun buildMediaItemWithSubs(subs: List<SourceSubtitle>): MediaItem {
+        val uri = Uri.parse(url)
+        val builder = MediaItem.Builder()
+            .setUri(uri)
+            .apply {
+                if (streamType.equals("m3u8", ignoreCase = true) ||
+                    streamType.equals("hls", ignoreCase = true) ||
+                    uri.lastPathSegment.orEmpty().substringBefore('?').endsWith(".m3u8", ignoreCase = true)
+                ) {
+                    setMimeType(MimeTypes.APPLICATION_M3U8)
+                } else if (streamType.equals("dash", true) || streamType.equals("mpd", true)) {
+                    setMimeType(MimeTypes.APPLICATION_MPD)
+                }
+            }
+        if (subs.isNotEmpty()) {
+            builder.setSubtitleConfigurations(
+                subs.map { track ->
+                    MediaItem.SubtitleConfiguration.Builder(Uri.parse(track.url))
+                        .setMimeType(track.mimeType.ifBlank { MimeTypes.TEXT_VTT })
+                        .setLanguage(track.language)
+                        .setLabel(track.title)
+                        .build()
+                },
+            )
+        }
+        return builder.build()
+    }
 
     val player = remember(context, url, normalizedHeaders, subtitleTracks, streamType, externalPlayer) {
         if (externalPlayer != null) return@remember externalPlayer
@@ -120,28 +157,12 @@ internal fun NativeStreamPlayer(
             .setLoadControl(loadControl)
             .build()
             .apply {
-                val uri = Uri.parse(url)
-                val mediaItemBuilder = MediaItem.Builder()
-                    .setUri(uri)
-                    .apply {
-                        if (streamType.equals("m3u8", ignoreCase = true) ||
-                            streamType.equals("hls", ignoreCase = true) ||
-                            uri.lastPathSegment.orEmpty().substringBefore('?').endsWith(".m3u8", ignoreCase = true)) {
-                            setMimeType(MimeTypes.APPLICATION_M3U8)
-                        } else if (streamType.equals("dash", true) || streamType.equals("mpd", true)) {
-                            setMimeType(MimeTypes.APPLICATION_MPD)
-                        }
-                    }
-                if (subtitleTracks.isNotEmpty()) {
-                    mediaItemBuilder.setSubtitleConfigurations(subtitleTracks.map { track ->
-                        MediaItem.SubtitleConfiguration.Builder(Uri.parse(track.url))
-                            .setMimeType(track.mimeType.ifBlank { MimeTypes.TEXT_VTT })
-                            .setLanguage(track.language)
-                            .setLabel(track.title)
-                            .build()
-                    })
+                val isoCodes = if (preferredAudioLanguage.isNotBlank()) languageToIsoCodes(preferredAudioLanguage) else emptyList()
+                if (isoCodes.isNotEmpty()) {
+                    trackSelectionParameters = trackSelectionParameters.buildUpon()
+                        .setPreferredAudioLanguages(*isoCodes.toTypedArray())
+                        .build()
                 }
-                val mediaItem = mediaItemBuilder.build()
                 setAudioAttributes(
                     AudioAttributes.Builder()
                         .setUsage(C.USAGE_MEDIA)
@@ -151,10 +172,32 @@ internal fun NativeStreamPlayer(
                 )
                 setHandleAudioBecomingNoisy(true)
                 volume = 1f
-                setMediaItem(mediaItem, startPositionMs)
+                setMediaItem(buildMediaItemWithSubs(subtitleTracks), startPositionMs)
                 playWhenReady = true
                 prepare()
             }
+    }
+
+    var appliedSubtitleOffsetMs by remember(player, url, subtitleTracks) { mutableLongStateOf(0L) }
+    LaunchedEffect(player, url, subtitleTracks, normalizedHeaders, subtitleOffsetMs) {
+        if (subtitleTracks.isEmpty() || subtitleOffsetMs == appliedSubtitleOffsetMs || externalPlayer != null) {
+            return@LaunchedEffect
+        }
+        val activeSubs = if (subtitleOffsetMs == 0L) {
+            subtitleTracks
+        } else {
+            SkipAndSubtitleHelper.shiftExternalSubtitles(context, subtitleTracks, normalizedHeaders, subtitleOffsetMs)
+        }
+        appliedSubtitleOffsetMs = subtitleOffsetMs
+        val pos = player.currentPosition.coerceAtLeast(0L)
+        val wasPlaying = player.playWhenReady
+        player.setMediaItem(buildMediaItemWithSubs(activeSubs), pos)
+        player.playWhenReady = wasPlaying
+        player.prepare()
+    }
+
+    var audioSessionId by remember(player) {
+        mutableIntStateOf((player as? ExoPlayer)?.audioSessionId ?: C.AUDIO_SESSION_ID_UNSET)
     }
 
     DisposableEffect(player, externalPlayer) {
@@ -165,6 +208,10 @@ internal fun NativeStreamPlayer(
 
             override fun onIsPlayingChanged(isPlaying: Boolean) {
                 currentOnPlayingChanged.value(isPlaying)
+            }
+
+            override fun onAudioSessionIdChanged(newSessionId: Int) {
+                audioSessionId = newSessionId
             }
 
             override fun onPlayerError(error: PlaybackException) {
@@ -181,6 +228,23 @@ internal fun NativeStreamPlayer(
             savePosition.value(player.currentPosition, player.duration)
             currentOnPlayerReady.value(null)
             if (externalPlayer == null) (player as? ExoPlayer)?.release()
+        }
+    }
+
+    DisposableEffect(audioSessionId, audioBoostGainMb) {
+        val enhancer = if (audioBoostGainMb > 0 && audioSessionId != C.AUDIO_SESSION_ID_UNSET && audioSessionId > 0) {
+            runCatching {
+                LoudnessEnhancer(audioSessionId).apply {
+                    setTargetGain(audioBoostGainMb.coerceIn(0, 1800))
+                    enabled = true
+                }
+            }.getOrNull()
+        } else null
+        onDispose {
+            runCatching {
+                enhancer?.enabled = false
+                enhancer?.release()
+            }
         }
     }
 
@@ -228,7 +292,7 @@ internal fun NativeStreamPlayer(
     )
 }
 
-@SuppressLint("SetJavaScriptEnabled")
+@SuppressLint("SetJavaScriptEnabled", "JavascriptInterface")
 @Composable
 internal fun NativeEmbedPlayer(
     url: String,
@@ -238,6 +302,7 @@ internal fun NativeEmbedPlayer(
     onLoadingChanged: (Boolean) -> Unit = {},
     onFullscreenToggle: (Boolean) -> Unit = {},
     onStreamExtracted: (Source) -> Unit = {},
+    onSkipSegmentsExtracted: (List<SkipSegment>) -> Unit = {},
     onError: (String) -> Unit = {},
 ) {
     val activity = LocalActivity.current as? ComponentActivity
@@ -245,6 +310,7 @@ internal fun NativeEmbedPlayer(
     val latestFullscreen = rememberUpdatedState(onFullscreenToggle)
     val latestError = rememberUpdatedState(onError)
     val latestExtracted = rememberUpdatedState(onStreamExtracted)
+    val latestSkipExtracted = rememberUpdatedState(onSkipSegmentsExtracted)
     val latestSniffEnabled = rememberUpdatedState(enableStreamSniff)
     val normalizedHeaders = remember(headers) { headers.toMap() }
     val primaryHost = remember(url) { runCatching { Uri.parse(url).host.orEmpty().lowercase() }.getOrDefault("") }
@@ -253,8 +319,42 @@ internal fun NativeEmbedPlayer(
     val scriptHandlerRef = remember { AtomicReference<ScriptHandler?>(null) }
     val sniffedForEmbed = remember { AtomicBoolean(false) }
     val attemptedCandidates = remember { Collections.synchronizedSet(mutableSetOf<String>()) }
+    val attemptedBridgePayloads = remember { Collections.synchronizedSet(mutableSetOf<String>()) }
     val probeCount = remember { AtomicInteger(0) }
     val sniffScope = remember { CoroutineScope(SupervisorJob() + Dispatchers.IO) }
+
+    val streamBridge = remember {
+        object {
+            @JavascriptInterface
+            fun post(payloadJson: String) {
+                if (payloadJson.isBlank() || payloadJson.length > 200_000) return
+                val currentEmbed = activeEmbedUrlRef.get()
+                val dedupKey = "${payloadJson.take(180)}:${payloadJson.length}"
+                if (!attemptedBridgePayloads.add(dedupKey)) return
+                sniffScope.launch {
+                    val (extracted, skips) = EmbedAdShield.processBridgePayload(payloadJson, currentEmbed)
+                    if (skips.isNotEmpty()) {
+                        withContext(Dispatchers.Main) {
+                            if (activeEmbedUrlRef.get() == currentEmbed) {
+                                latestSkipExtracted.value(skips)
+                            }
+                        }
+                    }
+                    if (extracted != null &&
+                        latestSniffEnabled.value &&
+                        activeEmbedUrlRef.get() == currentEmbed &&
+                        sniffedForEmbed.compareAndSet(false, true)
+                    ) {
+                        withContext(Dispatchers.Main) {
+                            if (activeEmbedUrlRef.get() == currentEmbed && latestSniffEnabled.value) {
+                                latestExtracted.value(extracted)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
 
     DisposableEffect(Unit) {
         onDispose { sniffScope.cancel() }
@@ -304,6 +404,7 @@ internal fun NativeEmbedPlayer(
                     userAgentString =
                         "Mozilla/5.0 (Linux; Android 13; Mobile) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36"
                 }
+                addJavascriptInterface(streamBridge, "SadifyStreamBridge")
                 scriptHandlerRef.getAndSet(EmbedAdShield.attach(this))?.remove()
                 webChromeClient = object : WebChromeClient() {
                     override fun onProgressChanged(view: WebView?, newProgress: Int) {
@@ -363,7 +464,7 @@ internal fun NativeEmbedPlayer(
                                 val candidate = EmbedAdShield.extractMediaCandidate(request, currentEmbed)
                                 if (candidate != null &&
                                     attemptedCandidates.add(candidate.url) &&
-                                    probeCount.incrementAndGet() <= 8
+                                    probeCount.incrementAndGet() <= 24
                                 ) {
                                     sniffScope.launch {
                                         val verified = EmbedAdShield.verifyPlayableStream(candidate)
@@ -469,6 +570,7 @@ internal fun NativeEmbedPlayer(
                 activeEmbedUrlRef.set(url)
                 sniffedForEmbed.set(false)
                 attemptedCandidates.clear()
+                attemptedBridgePayloads.clear()
                 probeCount.set(0)
                 webView.tag = targetKey
                 if (normalizedHeaders.isNotEmpty()) webView.loadUrl(url, normalizedHeaders)
@@ -481,6 +583,7 @@ internal fun NativeEmbedPlayer(
             val webView = container.tag as? WebView
             if (webViewRef === webView) webViewRef = null
             if (webView != null) {
+                runCatching { webView.removeJavascriptInterface("SadifyStreamBridge") }
                 webView.stopLoading()
                 webView.webChromeClient = null
                 webView.loadUrl("about:blank")
