@@ -149,10 +149,10 @@ internal fun SynopsisPage(
 
         var detailsHeightPx by remember(title) { mutableIntStateOf(0) }
         var stickerSizePx by remember(title, effectiveStickerUrl) { mutableStateOf(IntSize.Zero) }
-        var toolbarSlotCenterInRoot by remember(share) {
+        var toolbarSlotCenterInRoot by remember(showShare) {
             mutableStateOf<Offset?>(null)
         }
-        var toolbarSlotSize by remember(share) {
+        var toolbarSlotSize by remember(showShare) {
             mutableStateOf(IntSize((boxWidthPx * 0.45f).toInt(), with(density) { 44.dp.toPx() }.toInt()))
         }
 
@@ -302,6 +302,8 @@ internal fun SynopsisPage(
 
         // Hero PNG sticker continuously gliding from poster center into toolbar pill box on scroll
         if (!loading && title.isNotBlank()) {
+            val heroMaxWidthDp = maxWidth * 0.78f
+            val heroMaxHeightDp = artHeight * .28f
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -335,8 +337,8 @@ internal fun SynopsisPage(
                     SynopsisWordmark(
                         title = title,
                         logo = stickerUrl,
-                        maxWidth = maxWidth * 0.78f,
-                        maxHeight = artHeight * .28f,
+                        maxWidth = heroMaxWidthDp,
+                        maxHeight = heroMaxHeightDp,
                     )
                 }
             }

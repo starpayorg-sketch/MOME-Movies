@@ -378,7 +378,9 @@ fun MomeApp() {
                                 )
                         }
                         targetState is MomeScreenTarget.MainTab && initialState is MomeScreenTarget.MainTab -> {
-                            val forward = targetState.tab.orderIndex() >= initialState.tab.orderIndex()
+                            val nextTab = (targetState as MomeScreenTarget.MainTab).tab
+                            val prevTab = (initialState as MomeScreenTarget.MainTab).tab
+                            val forward = nextTab.orderIndex() >= prevTab.orderIndex()
                             val dir = if (forward) 1 else -1
                             (slideInHorizontally(tween(280, easing = MomeMotion.FastOutCubic)) { (it / 6) * dir } +
                                 scaleIn(initialScale = 0.96f, animationSpec = tween(280, easing = MomeMotion.FastOutCubic)) +
