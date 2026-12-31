@@ -205,6 +205,17 @@ internal fun ProviderManagerScreen(manager: NativeProviderManager, onBack: () ->
                                 popup = ProviderPopup.Sources
                             }
                             ProviderMenuItem(
+                                "Use Local Dev (127.0.0.1:3001)",
+                                R.drawable.provider_sources,
+                                active == null,
+                            ) {
+                                overflow = false
+                                source = repository.addSource("http://127.0.0.1:3001", makeDefault = true)
+                                installedTab = false
+                                filter = ""
+                                refresh++
+                            }
+                            ProviderMenuItem(
                                 "Refresh list",
                                 R.drawable.provider_refresh,
                                 !loading && active == null,
@@ -403,7 +414,8 @@ private fun ProviderRow(
     onUse: () -> Unit,
 ) {
     var menu by remember { mutableStateOf(false) }
-    val update = local != null && local.version != catalog.version && !catalog.disabled
+    val isLocalDev = row.source.url.startsWith("http://", ignoreCase = true)
+    val update = local != null && (isLocalDev || local.version != catalog.version) && !catalog.disabled
     Row(
         Modifier.fillMaxWidth().padding(start = 14.dp, end = 4.dp).heightIn(min = 64.dp),
         verticalAlignment = Alignment.CenterVertically,
@@ -475,7 +487,7 @@ private fun ProviderRow(
                 }
                 MomeMenu(expanded = menu, onDismissRequest = { menu = false }) {
                     if (update)
-                        ProviderMenuItem("Update", R.drawable.ic_download) {
+                        ProviderMenuItem(if (isLocalDev) "Hot Reload" else "Update", R.drawable.ic_download) {
                             menu = false
                             onInstall()
                         }

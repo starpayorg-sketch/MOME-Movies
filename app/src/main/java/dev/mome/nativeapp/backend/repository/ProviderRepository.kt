@@ -9,11 +9,11 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
 import java.io.IOException
+import java.net.HttpURLConnection
 import java.net.URL
 import java.security.MessageDigest
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
-import javax.net.ssl.HttpsURLConnection
 
 data class ProviderSource(
     val author: String,
@@ -169,7 +169,7 @@ class NativeProviderRepository(context: Context) {
         val cache = synchronized(lock) {
             prefs.getString(cacheKey, null)?.let(::parseManifestCache)
         }
-        if (!force && cache != null && System.currentTimeMillis() - cache.first < MANIFEST_TTL_MS) {
+        if (!force && !isLocalDevSourceUrl(source.url) && cache != null && System.currentTimeMillis() - cache.first < MANIFEST_TTL_MS) {
             return markInstalled(cache.second)
         }
 
@@ -363,7 +363,9 @@ class NativeProviderRepository(context: Context) {
 
     private fun validateProvider(provider: ProviderExtension, allowDisabled: Boolean) {
         require(provider.value.matches(Regex("[A-Za-z0-9_-][A-Za-z0-9._-]{0,119}"))) { "Provider ID contains unsupported characters." }
-        require(provider.source.url.startsWith("https://")) { "Provider sources must use HTTPS." }
+        require(provider.source.url.startsWith("https://") || isLocalDevSourceUrl(provider.source.url)) {
+            "Provider sources must use HTTPS or localhost dev server."
+        }
         require(provider.displayName.isNotBlank()) { "Provider name is missing." }
         require(provider.version.isNotBlank()) { "Provider version is missing." }
         if (!allowDisabled) require(!provider.disabled) { "This provider is disabled in its manifest." }
@@ -480,9 +482,20 @@ class NativeProviderRepository(context: Context) {
         return runCatching { normalizeSource(sourceValue).copy(isDefault = true) }.getOrNull()
     }
 
+    private fun isLoopbackDevHost(host: String?): Boolean =
+        host?.lowercase() in setOf("127.0.0.1", "localhost", "10.0.2.2")
+
+    private fun isLocalDevSourceUrl(url: String): Boolean = runCatching {
+        val uri = URL(url)
+        uri.protocol.equals("http", ignoreCase = true) && isLoopbackDevHost(uri.host)
+    }.getOrDefault(false)
+
     private fun normalizeSource(value: String): ProviderSource {
         val input = value.trim().removeSuffix("/")
         require(input.isNotBlank()) { "Provider source is required." }
+        if (input.equals("local-dev", true) || input.equals("dev", true)) {
+            return LOCAL_DEV_SOURCE
+        }
         val isUrl = input.startsWith("https://", true) || input.startsWith("http://", true)
         if (!isUrl) {
             val author = input.removePrefix("@").trim()
@@ -491,7 +504,12 @@ class NativeProviderRepository(context: Context) {
         }
         val uri = URL(input)
         require(uri.protocol in setOf("http", "https") && uri.userInfo == null && uri.query == null && uri.ref == null) {
-            "Provider sources must be GitHub or raw.githubusercontent.com URLs."
+            "Provider sources must be GitHub, raw.githubusercontent.com, or localhost URLs."
+        }
+        if (isLoopbackDevHost(uri.host)) {
+            val portPart = if (uri.port > 0) ":${uri.port}" else ""
+            val cleanPath = uri.path.trimEnd('/')
+            return ProviderSource("local-dev", "${uri.scheme.lowercase()}://${uri.host}$portPart$cleanPath")
         }
         val segments = uri.path.split('/').filter(String::isNotBlank)
         val parsed = when (uri.host.lowercase()) {
@@ -542,9 +560,12 @@ class NativeProviderRepository(context: Context) {
     private suspend fun fetchText(address: String, maxBytes: Int): String = withContext(Dispatchers.IO) {
         var current = URL(address)
         repeat(MAX_REDIRECTS + 1) { attempt ->
-            require(current.protocol == "https" && current.host.isNotBlank() && current.userInfo == null) { "Use an HTTPS URL." }
-            val connection = current.openConnection() as? HttpsURLConnection
-                ?: throw IllegalArgumentException("Provider source must use HTTPS.")
+            val isLocalDev = current.protocol.equals("http", ignoreCase = true) && isLoopbackDevHost(current.host)
+            require((current.protocol == "https" || isLocalDev) && current.host.isNotBlank() && current.userInfo == null) {
+                "Use an HTTPS URL or localhost dev server."
+            }
+            val connection = current.openConnection() as? HttpURLConnection
+                ?: throw IllegalArgumentException("Provider source must use HTTP/HTTPS.")
             try {
                 connection.connectTimeout = CONNECT_TIMEOUT_MS
                 connection.readTimeout = READ_TIMEOUT_MS
@@ -554,7 +575,10 @@ class NativeProviderRepository(context: Context) {
                     require(attempt < MAX_REDIRECTS) { "Too many redirects." }
                     val location = connection.getHeaderField("Location") ?: error("Redirect did not include a destination.")
                     current = URL(current, location)
-                    require(current.protocol == "https" && current.userInfo == null) { "Provider source redirected to an unsafe URL." }
+                    val redirectLocal = current.protocol.equals("http", ignoreCase = true) && isLoopbackDevHost(current.host)
+                    require((current.protocol == "https" || redirectLocal) && current.userInfo == null) {
+                        "Provider source redirected to an unsafe URL."
+                    }
                     return@repeat
                 }
                 if (status !in 200..299) throw IOException("Server returned HTTP $status for ${current.host}.")
@@ -597,6 +621,10 @@ class NativeProviderRepository(context: Context) {
         val DEFAULT_SOURCE = ProviderSource(
             author = "starpayorg-sketch",
             url = "https://raw.githubusercontent.com/starpayorg-sketch/vega-providers/refs/heads/main",
+        )
+        val LOCAL_DEV_SOURCE = ProviderSource(
+            author = "local-dev",
+            url = "http://127.0.0.1:3001",
         )
         private val LEGACY_DEFAULT_SOURCE = ProviderSource(
             author = "starpayorg-sketch",
