@@ -804,7 +804,7 @@ private fun MochyHeroIndicators(
             val isRollSlot = hasGacha && i == totalSlides
             val width by animateDpAsState(
                 targetValue = if (selected) 20.dp else 6.dp,
-                animationSpec = MomeMotion.Morph,
+                animationSpec = MomeMotion.spec(MomeMotionGroup.TABS, threshold = 0.1.dp),
                 label = "dotW",
             )
             Box(

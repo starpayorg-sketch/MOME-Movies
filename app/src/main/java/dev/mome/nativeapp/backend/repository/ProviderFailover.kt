@@ -441,7 +441,7 @@ internal fun Map<String, Any?>.toProviderSource(index: Int, baseUrl: String): So
             if (quality.endsWith("p", true) || quality.any { !it.isDigit() }) quality else "${quality}p"
         },
         txt("tag"),
-    ).filter { it.isNotBlank() }.joinToString(" · ").ifBlank { "Stream ${index + 1}" }
+    ).filterNotNull().filter { it.isNotBlank() }.joinToString(" · ").ifBlank { "Stream ${index + 1}" }
     val streamType = txt("streamType").ifBlank { txt("type") }.ifBlank {
         when {
             link.substringBefore('?').endsWith(".m3u8", true) -> "hls"

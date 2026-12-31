@@ -227,10 +227,12 @@ internal fun groupTargetsByQuality(
         }
     }
 
-    val grouped = LinkedHashMap<String, List<QualityDownloadItem>>()
+    val grouped = LinkedHashMap<String, MutableList<QualityDownloadItem>>()
     items.sortedBy { qualityTierOrder(it.quality) }
         .groupByTo(grouped) { it.quality }
-    return grouped
+    return LinkedHashMap<String, List<QualityDownloadItem>>(grouped.size).apply {
+        putAll(grouped)
+    }
 }
 
 // ---------------------------------------------------------------------------
