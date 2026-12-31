@@ -12,7 +12,9 @@ import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
@@ -36,7 +38,13 @@ import okhttp3.Request
 import java.util.concurrent.TimeUnit
 
 @Composable
-internal fun EpisodeDownloadPicker(item: ProviderContentRef, target: StreamTarget, manager: NativeProviderManager, close: () -> Unit) {
+internal fun EpisodeDownloadPicker(
+    item: ProviderContentRef,
+    target: StreamTarget,
+    manager: NativeProviderManager,
+    initialQualityFilter: String? = null,
+    close: () -> Unit,
+) {
     val title = listOf(item.title, target.title).distinct().joinToString(" · ")
     var choices by remember(target) { mutableStateOf(emptyList<Source>()) }
     var status by remember(target) { mutableStateOf("Finding download sources…") }
@@ -45,16 +53,33 @@ internal fun EpisodeDownloadPicker(item: ProviderContentRef, target: StreamTarge
     LaunchedEffect(target, attempt) {
         error = ""
         try {
-            val result = resolveEpisode(item.provider, target, manager) { status = it }
-            choices = result.alternatives.ifEmpty { listOf(result) }
+            val result = resolveEpisode(
+                provider = item.provider,
+                target = target,
+                manager = manager,
+                title = item.title,
+                year = item.post["year"]?.toString().orEmpty(),
+                imdbId = item.post["imdbId"]?.toString().orEmpty().ifBlank { item.post["imdb_id"]?.toString().orEmpty() },
+                tmdbId = item.post["tmdbId"]?.toString().orEmpty().ifBlank { item.post["tmdb_id"]?.toString().orEmpty() },
+            ) { status = it }
+            choices = (listOf(result) + result.alternatives).distinctBy { it.url to it.headers }
         } catch (cancel: CancellationException) {
             throw cancel
         } catch (failure: Exception) {
             error = failure.localizedMessage ?: "Could not load download sources."
         }
     }
-    DownloadSourceDialog(title, "Download ${target.title}", choices, status, error,
-        retry = { attempt++ }, close = close, artwork = item.image)
+    DownloadSourceDialog(
+        title = title,
+        heading = "Download ${target.title}",
+        choices = choices,
+        status = status,
+        loadError = error,
+        retry = { attempt++ },
+        close = close,
+        artwork = item.image,
+        initialQualityFilter = initialQualityFilter,
+    )
 }
 
 private fun extractSizeFromLabel(label: String): String? {
@@ -80,6 +105,7 @@ internal fun DownloadSourceDialog(
     loadError: String = "", retry: (() -> Unit)? = null, close: () -> Unit,
     onQueued: (NativeDownloadRecord) -> Unit = {},
     artwork: String = "",
+    initialQualityFilter: String? = null,
 ) {
     val context = LocalContext.current
     var enqueueError by remember { mutableStateOf("") }
@@ -89,10 +115,28 @@ internal fun DownloadSourceDialog(
     ) { }
     val notificationPermission = android.Manifest.permission.POST_NOTIFICATIONS
 
+    val downloadable = remember(choices) {
+        choices.filter { !it.type.equals("embed", true) }
+            .sortedBy { qualityTierOrder(extractQualityTier(it.label)) }
+    }
+    val qualities = remember(downloadable) {
+        val tiers = downloadable.map { extractQualityTier(it.label) }.distinct()
+        if (tiers.size > 1) listOf("All") + tiers else emptyList()
+    }
+    var selectedQuality by remember(qualities, initialQualityFilter) {
+        mutableStateOf(
+            if (initialQualityFilter != null && initialQualityFilter in qualities) initialQualityFilter else "All",
+        )
+    }
+    val filteredChoices = remember(downloadable, selectedQuality) {
+        if (selectedQuality == "All" || qualities.isEmpty()) downloadable
+        else downloadable.filter { extractQualityTier(it.label) == selectedQuality }
+    }
+
     val sizes = remember { mutableStateMapOf<String, String>() }
-    LaunchedEffect(choices) {
+    LaunchedEffect(downloadable) {
         withContext(Dispatchers.IO) {
-            choices.forEach { src ->
+            downloadable.forEach { src ->
                 val labelSize = extractSizeFromLabel(src.label)
                 if (labelSize != null) {
                     sizes[src.url] = labelSize
@@ -167,7 +211,51 @@ internal fun DownloadSourceDialog(
                     fontSize = 13.5.sp,
                 )
             }
+        } else if (downloadable.isEmpty() && error.isEmpty()) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 18.dp, vertical = 22.dp),
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                Text(
+                    text = "Only web embed servers are available for this stream. Try another server or provider for direct downloads.",
+                    color = Color.White.copy(alpha = 0.78f),
+                    fontSize = 13.5.sp,
+                )
+                if (retry != null) {
+                    TextButton(onClick = retry) {
+                        Text("Check other providers", color = Color.White)
+                    }
+                }
+            }
         } else {
+            if (qualities.isNotEmpty()) {
+                LazyRow(
+                    modifier = Modifier.fillMaxWidth().padding(bottom = 6.dp),
+                    contentPadding = PaddingValues(horizontal = 12.dp),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    items(qualities) { tier ->
+                        val active = tier == selectedQuality
+                        Box(
+                            modifier = Modifier
+                                .clip(CircleShape)
+                                .background(if (active) Color.White else Color.White.copy(alpha = 0.10f))
+                                .clickable { selectedQuality = tier }
+                                .padding(horizontal = 12.dp, vertical = 5.dp),
+                        ) {
+                            Text(
+                                text = tier,
+                                color = if (active) Color.Black else Color.White.copy(alpha = 0.85f),
+                                fontSize = 12.sp,
+                                fontWeight = if (active) FontWeight.Bold else FontWeight.Medium,
+                            )
+                        }
+                    }
+                }
+            }
             LazyColumn(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -175,7 +263,7 @@ internal fun DownloadSourceDialog(
                 verticalArrangement = Arrangement.spacedBy(4.dp),
                 contentPadding = PaddingValues(vertical = 6.dp),
             ) {
-                items(choices) { source ->
+                items(filteredChoices) { source ->
                     val interactionSource = remember { MutableInteractionSource() }
                     val isPressed by interactionSource.collectIsPressedAsState()
                     val scale by animateFloatAsState(
@@ -187,6 +275,7 @@ internal fun DownloadSourceDialog(
                         label = "downloadItemScale",
                     )
                     val sizeBadge = sizes[source.url] ?: extractSizeFromLabel(source.label)
+                    val tierBadge = extractQualityTier(source.label)
 
                     Row(
                         modifier = Modifier
@@ -221,6 +310,21 @@ internal fun DownloadSourceDialog(
                             tint = Color.White,
                             modifier = Modifier.size(19.dp),
                         )
+                        if (tierBadge != "Direct") {
+                            Box(
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(5.dp))
+                                    .background(Color.White.copy(alpha = 0.14f))
+                                    .padding(horizontal = 6.dp, vertical = 2.dp),
+                            ) {
+                                Text(
+                                    text = tierBadge,
+                                    color = Color.White,
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.Bold,
+                                )
+                            }
+                        }
                         Text(
                             text = source.label,
                             modifier = Modifier

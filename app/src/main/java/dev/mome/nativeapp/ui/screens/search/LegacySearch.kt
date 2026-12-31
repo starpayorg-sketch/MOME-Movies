@@ -18,6 +18,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.ui.draw.clip
@@ -33,6 +34,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
@@ -48,19 +50,30 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.foundation.layout.statusBarsPadding
 import coil.compose.AsyncImage
+import dev.mome.nativeapp.MomeFastCache
 import dev.mome.nativeapp.NativeProviderManager
 import dev.mome.nativeapp.ProviderContentRef
 import dev.mome.nativeapp.ProviderExtension
+import dev.mome.nativeapp.ProviderFailover
 import dev.mome.nativeapp.R
 import dev.mome.nativeapp.ResumeMedia
 import dev.mome.nativeapp.Source
-import dev.mome.nativeapp.SourceSubtitle
 import dev.mome.nativeapp.toContentRef
 import dev.mome.nativeapp.toJson
+import dev.mome.nativeapp.toProviderSource
 import org.json.JSONArray
 import org.json.JSONObject
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.supervisorScope
 import kotlinx.coroutines.withTimeoutOrNull
+import java.util.concurrent.ConcurrentHashMap
+
+private object ProviderHomeMemoryCache {
+    val sections = ConcurrentHashMap<String, ProviderHomeSection>()
+}
 
 private data class ProviderHomeSection(
     val provider: ProviderExtension,
@@ -88,13 +101,14 @@ private fun Map<String, Any?>.watchTarget(group: String, type: String, fallback:
     if (address.isBlank()) return null
     val uri = Uri.parse(address)
     val extension = uri.lastPathSegment.orEmpty().substringAfterLast('.', "").lowercase()
+    val streamKind = text("streamType").ifBlank { text("type") }.lowercase()
     val direct = uri.scheme.equals("magnet", true) || (uri.scheme in listOf("https", "http") &&
         (extension in setOf("m3u8", "mpd", "mp4", "m4v", "mkv", "webm", "torrent") ||
-            text("type").lowercase() in setOf("hls", "m3u8", "dash", "mpd", "video/mp4")))
+            streamKind in setOf("hls", "m3u8", "dash", "mpd", "video/mp4", "embed")))
     return StreamTarget(text("title").ifBlank { text("name") }.ifBlank { fallback }, address,
         text("type").takeIf { it == "movie" || it == "series" } ?: type.ifBlank { "movie" },
         group, text("image"), text("description"),
-        if (direct) asSource(0, address) else null,
+        if (direct) toProviderSource(0, address) else null,
         text("duration").takeIf { Regex("""(?:\d+:)?\d{1,3}:\d{2}""").matches(it) }.orEmpty())
 }
 
@@ -110,13 +124,17 @@ internal fun ProviderHomeScreen(
     dynamicHomeScreen: Boolean = true,
     onHeroArtwork: ((String) -> Unit)? = null,
     onScrollFraction: ((Float) -> Unit)? = null,
+    onFallbackProvider: ((ProviderExtension) -> Unit)? = null,
 ) {
     val context = LocalContext.current
     val enabledProvider = activeProvider?.takeUnless { it.disabled }
     var lastLoadedRefresh by rememberSaveable(enabledProvider) { mutableIntStateOf(-1) }
     val listState = rememberLazyListState()
+    val providerCacheKey = remember(enabledProvider) {
+        enabledProvider?.let { "${it.source.author}:${it.value}:${it.version}" }
+    }
     var section by remember(enabledProvider) {
-        mutableStateOf(enabledProvider?.let { readProviderHomeCache(context, it) })
+        mutableStateOf(providerCacheKey?.let { ProviderHomeMemoryCache.sections[it] })
     }
     var loading by remember(enabledProvider, refresh) {
         mutableStateOf(enabledProvider != null && (lastLoadedRefresh != refresh || section == null))
@@ -124,71 +142,194 @@ internal fun ProviderHomeScreen(
     var attempt by remember(enabledProvider) { mutableIntStateOf(0) }
     LaunchedEffect(manager, refresh, enabledProvider, attempt) {
         val provider = enabledProvider
-        if (provider == null || (lastLoadedRefresh == refresh && section != null)) {
+        val cacheKey = providerCacheKey
+        if (provider == null || cacheKey == null || (lastLoadedRefresh == refresh && section != null)) {
             loading = false
             return@LaunchedEffect
         }
         loading = true
         try {
-            val previous = section
-            val catalog = manager.getCatalog(provider)
-            val pending = ProviderHomeSection(
-                provider,
-                catalog.map { item ->
-                    val label = item["title"]?.toString()?.ifBlank { null } ?: "Movies"
-                    val filter = item["filter"]?.toString().orEmpty()
-                    val cachedPosts = previous?.catalogs?.firstOrNull { it.filter == filter }?.posts.orEmpty()
-                    ProviderHomeCatalog(label, cachedPosts, filter, emptyList())
-                },
-                previous?.hasGenres ?: false,
-            )
-            section = pending
-            val loadedCatalogs = pending.catalogs.map { row ->
-                try {
-                    val posts = manager.getPosts(provider, row.filter).map { ProviderContentRef(provider, it) }
-                    row.copy(posts = posts)
-                } catch (cancelled: CancellationException) {
-                    throw cancelled
-                } catch (failure: Exception) {
-                    row.copy(error = failure.localizedMessage ?: "Provider is unavailable.")
+            // Hydrate from non-blocking atomic disk cache first (~2ms on IO) before hitting QuickJS
+            if (section == null) {
+                readProviderHomeCache(context, provider)?.let { cached ->
+                    ProviderHomeMemoryCache.sections[cacheKey] = cached
+                    section = cached
+                    MomeFastCache.prefetchImages(
+                        context,
+                        cached.catalogs.flatMap { it.posts.take(6) }.map { it.image },
+                    )
+                    cached.catalogs.firstNotNullOfOrNull { it.posts.firstOrNull() }?.let { hero ->
+                        manager.prefetchMeta(provider, hero.link)
+                    }
                 }
             }
-            val hasGenres = try {
-                manager.getGenres(provider).isNotEmpty()
-            } catch (cancelled: CancellationException) {
-                throw cancelled
-            } catch (_: Exception) {
-                pending.hasGenres
+            val previous = section
+            val forceNet = refresh > 0 || attempt > 0
+            if (forceNet) ProviderFailover.resetHealth()
+            val (catalog, hasGenres) = coroutineScope {
+                val catJob = async { manager.getCatalog(provider, forceRefresh = forceNet) }
+                val genJob = async {
+                    runCatching { manager.getGenres(provider).isNotEmpty() }.getOrElse { previous?.hasGenres ?: false }
+                }
+                catJob.await() to genJob.await()
             }
-            val completed = pending.copy(catalogs = loadedCatalogs, hasGenres = hasGenres)
-            section = completed
-            saveProviderHomeCache(context, completed)
+            val pendingRows = catalog.map { item ->
+                val label = item["title"]?.toString()?.ifBlank { null } ?: "Movies"
+                val filter = item["filter"]?.toString().orEmpty()
+                val cachedPosts = previous?.catalogs?.firstOrNull { it.filter == filter }?.posts.orEmpty()
+                ProviderHomeCatalog(label, cachedPosts, filter, emptyList())
+            }.toMutableList()
+            val pendingSection = ProviderHomeSection(provider, pendingRows.toList(), hasGenres)
+            section = pendingSection
+
+            val rowLock = Any()
+            var prefetchedTop = false
+            supervisorScope {
+                pendingRows.indices.map { index ->
+                    launch {
+                        val row = pendingRows[index]
+                        val updatedRow = try {
+                            val posts = manager.getPosts(provider, row.filter).map { ProviderContentRef(provider, it) }
+                            row.copy(posts = posts, error = "")
+                        } catch (cancelled: CancellationException) {
+                            throw cancelled
+                        } catch (failure: Exception) {
+                            row.copy(error = failure.localizedMessage ?: "Provider is unavailable.")
+                        }
+                        val snapshot = synchronized(rowLock) {
+                            pendingRows[index] = updatedRow
+                            ProviderHomeSection(provider, pendingRows.toList(), hasGenres)
+                        }
+                        ProviderHomeMemoryCache.sections[cacheKey] = snapshot
+                        section = snapshot
+                        if (updatedRow.posts.isNotEmpty() && !prefetchedTop) {
+                            prefetchedTop = true
+                            MomeFastCache.prefetchImages(context, updatedRow.posts.take(12).map { it.image })
+                            updatedRow.posts.take(3).forEach { post ->
+                                manager.prefetchMeta(provider, post.link)
+                            }
+                        }
+                    }
+                }.forEach { it.join() }
+            }
+            val completed = synchronized(rowLock) {
+                ProviderHomeSection(provider, pendingRows.toList(), hasGenres)
+            }
+            if (completed.catalogs.any { it.posts.isNotEmpty() }) {
+                ProviderFailover.markSuccess(provider)
+                ProviderHomeMemoryCache.sections[cacheKey] = completed
+                section = completed
+                saveProviderHomeCache(context, completed)
+            } else {
+                val healthy = if (previous == null && onFallbackProvider != null) {
+                    ProviderFailover.findHealthyHomeProvider(manager, provider)
+                } else {
+                    ProviderFailover.markFailure(provider)
+                    null
+                }
+                if (healthy != null) {
+                    onFallbackProvider?.invoke(healthy.first)
+                    return@LaunchedEffect
+                }
+                ProviderHomeMemoryCache.sections[cacheKey] = completed
+                section = completed
+            }
             lastLoadedRefresh = refresh
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (failure: Exception) {
-            section = ProviderHomeSection(
-                provider,
-                listOf(ProviderHomeCatalog("Movies", emptyList(), "", emptyList(), failure.localizedMessage ?: "Provider is unavailable.")),
-                false,
-            )
+            ProviderFailover.markFailure(provider)
+            if (section == null && onFallbackProvider != null) {
+                val healthy = ProviderFailover.findHealthyHomeProvider(manager, provider)
+                if (healthy != null) {
+                    onFallbackProvider.invoke(healthy.first)
+                    return@LaunchedEffect
+                }
+            }
+            if (section == null) {
+                section = ProviderHomeSection(
+                    provider,
+                    listOf(ProviderHomeCatalog("Movies", emptyList(), "", emptyList(), failure.localizedMessage ?: "Provider is unavailable.")),
+                    false,
+                )
+            }
         } finally {
             loading = false
         }
     }
 
-    val featured = section?.catalogs?.firstNotNullOfOrNull { it.posts.firstOrNull() }
-    var featuredMeta by remember(featured?.provider?.value, featured?.link) { mutableStateOf<Map<String, Any?>?>(null) }
-    LaunchedEffect(featured?.provider?.value, featured?.link) {
-        if (featured != null) {
-            featuredMeta = runCatching { manager.getMeta(featured.provider, featured.link) }.getOrNull()
+    val catalogsList = section?.catalogs.orEmpty()
+    val heroEntries = remember(catalogsList) {
+        val out = ArrayList<Pair<String, ProviderContentRef>>()
+        val seen = HashSet<String>()
+        var col = 0
+        while (out.size < 8) {
+            var added = false
+            for (cat in catalogsList) {
+                val post = cat.posts.getOrNull(col) ?: continue
+                if (seen.add(post.link)) {
+                    out.add(cat.title to post)
+                    added = true
+                    if (out.size >= 8) break
+                }
+            }
+            if (!added) break
+            col++
+        }
+        out.toList()
+    }
+    val gachaEntries = remember(catalogsList) {
+        catalogsList.flatMap { cat -> cat.posts.map { cat.title to it } }
+            .distinctBy { it.second.link }
+            .take(30)
+    }
+    val heroMetaByLink = remember(enabledProvider?.value) { mutableStateMapOf<String, Map<String, Any?>>() }
+    LaunchedEffect(heroEntries) {
+        heroEntries.forEach { (_, post) ->
+            if (post.link !in heroMetaByLink) {
+                manager.getMetaImmediate(post.provider, post.link)?.let { heroMetaByLink[post.link] = it }
+            }
+        }
+        supervisorScope {
+            heroEntries.take(4).forEach { (_, post) ->
+                if (post.link !in heroMetaByLink) {
+                    launch {
+                        runCatching { manager.getMeta(post.provider, post.link) }.getOrNull()?.let {
+                            heroMetaByLink[post.link] = it
+                        }
+                    }
+                }
+            }
         }
     }
-    val featureTitle = featuredMeta?.get("title")?.toString()?.takeUnless { it == "null" }
-        ?.ifBlank { null } ?: featured?.title.orEmpty()
-    val featureImage = listOf("background", "image", "poster")
-        .firstNotNullOfOrNull { key -> featuredMeta?.get(key)?.toString()?.takeIf { it.startsWith("http") } }
-        ?: featured?.image.orEmpty()
+    val providerBadge = enabledProvider?.displayName?.ifBlank { null } ?: "Sadify"
+    fun toHeroSlide(catTitle: String, ref: ProviderContentRef): MochyHeroSlide {
+        val meta = heroMetaByLink[ref.link]
+        val resolvedTitle = meta?.get("title")?.toString()?.takeUnless { it == "null" }?.ifBlank { null } ?: ref.title
+        val art = listOf("background", "image", "poster")
+            .firstNotNullOfOrNull { key -> meta?.get(key)?.toString()?.takeIf { it.startsWith("http") } }
+            ?: ref.image
+        return MochyHeroSlide(
+            id = ref.link,
+            title = resolvedTitle,
+            subtitle = meta?.text("year")?.ifBlank { null } ?: ref.post.text("year"),
+            imageUrl = art,
+            badgeLabel = "$catTitle · $providerBadge",
+            thumbUrl = ref.image.takeIf { it.startsWith("http") },
+            logoUrl = meta?.text("logo")?.ifBlank { null } ?: ref.post.text("logo").ifBlank { null },
+            imdbId = meta?.text("imdbId")?.ifBlank { null } ?: ref.post.text("imdbId").ifBlank { null },
+            genres = meta?.genreLabels()?.ifEmpty { null } ?: ref.post.genreLabels(),
+            onOpen = { onSelect(ref) },
+        )
+    }
+    val heroSlides = remember(heroEntries, heroMetaByLink.size, providerBadge) {
+        heroEntries.map { (catTitle, ref) -> toHeroSlide(catTitle, ref) }
+    }
+    val gachaSlides = remember(gachaEntries, heroMetaByLink.size, providerBadge) {
+        gachaEntries.map { (catTitle, ref) -> toHeroSlide(catTitle, ref) }
+    }
+    var activeHeroArt by remember(enabledProvider?.value) { mutableStateOf("") }
+    val featureImage = activeHeroArt.ifBlank { heroSlides.firstOrNull()?.imageUrl.orEmpty() }
     LaunchedEffect(featureImage) {
         if (featureImage.isNotBlank()) onHeroArtwork?.invoke(featureImage)
     }
@@ -199,39 +340,52 @@ internal fun ProviderHomeScreen(
         val defaultAccent = MomeOnSurface
         remember(defaultBg, defaultAccent) { SynopsisPalette(defaultBg, defaultAccent, 0.26f) }
     }
-    LaunchedEffect(listState) {
-        snapshotFlow {
-            if (listState.firstVisibleItemIndex > 0) 1f
-            else (listState.firstVisibleItemScrollOffset / 520f).coerceIn(0f, 1f)
-        }.collect { onScrollFraction?.invoke(it) }
+    val collapsePx = with(androidx.compose.ui.platform.LocalDensity.current) { mochyHeroHeight().toPx().coerceAtLeast(1f) * 0.88f }
+    val heroScrollProgress = {
+        if (listState.firstVisibleItemIndex > 0) 1f
+        else (listState.firstVisibleItemScrollOffset / collapsePx).coerceIn(0f, 1f)
     }
-    Box(Modifier.fillMaxSize().background(if (dynamicHomeScreen) palette.wash else defaultBg)) {
+    LaunchedEffect(listState, collapsePx) {
+        snapshotFlow(heroScrollProgress).collect { onScrollFraction?.invoke(it) }
+    }
+    val screenBackdropMod = if (dynamicHomeScreen) {
+        Modifier.background(
+            Brush.verticalGradient(
+                0f to palette.wash,
+                0.55f to palette.wash,
+                1f to defaultBg,
+            ),
+        )
+    } else {
+        Modifier.background(defaultBg)
+    }
+    Box(Modifier.fillMaxSize().then(screenBackdropMod)) {
         if (dynamicHomeScreen) {
             MomeHomeTopGlow(
                 leftColor = palette.cornerLeft,
                 rightColor = palette.cornerRight,
                 visibility = {
                     if (listState.firstVisibleItemIndex > 0) 0f
-                    else (1f - listState.firstVisibleItemScrollOffset / 600f).coerceIn(0f, 1f)
+                    else (1f - (listState.firstVisibleItemScrollOffset / collapsePx) * 1.15f).coerceIn(0f, 1f)
                 },
                 modifier = Modifier.fillMaxWidth().height(260.dp),
             )
         }
         LazyColumn(
             state = listState,
-            modifier = Modifier.springEdge().fillMaxSize(),
-            contentPadding = PaddingValues(bottom = if (dynamicHomeScreen) 104.dp else 24.dp),
+            modifier = Modifier.springEdge(anchorTop = true).fillMaxSize(),
+            contentPadding = PaddingValues(bottom = if (dynamicHomeScreen) 128.dp else 32.dp),
         ) {
-            if (featured != null) item(key = "home-cover") {
-                ProviderHero(
-                    image = featureImage,
-                    title = featureTitle,
-                    genres = featuredMeta.orEmpty().genreLabels(),
-                    logo = featuredMeta?.text("logo") ?: featured.post.text("logo"),
-                    imdbId = featuredMeta?.text("imdbId"),
+            if (heroSlides.isNotEmpty()) item(key = "home-cover") {
+                MochyHeroCarousel(
+                    slides = heroSlides,
+                    gachaPool = gachaSlides,
+                    scrollProgress = heroScrollProgress,
                     palette = palette,
                     dynamicBg = dynamicHomeScreen,
-                    onSelect = { onSelect(featured) },
+                    onActiveArtwork = { art ->
+                        if (art.isNotBlank()) activeHeroArt = art
+                    },
                 )
             }
             if (enabledProvider == null) item {
@@ -240,7 +394,7 @@ internal fun ProviderHomeScreen(
                     Text("Open Settings → Provider Manager to install providers.", color = MaterialTheme.colorScheme.onSurfaceVariant)
                 }
             }
-            if (loading && featured == null) item(key = "home-cover") {
+            if (loading && heroSlides.isEmpty()) item(key = "home-cover") {
                 if (section == null) ProviderHomeLoadingSkeleton() else HomeCoverSkeleton()
             }
             if (continueWatching != null) item(key = "continue-watching") { continueWatching() }
@@ -323,17 +477,34 @@ internal fun ProviderHomeScreen(
                 }
             }
         }
+        }
+        if (dynamicHomeScreen) {
+            Box(
+                Modifier
+                    .align(Alignment.BottomCenter)
+                    .fillMaxWidth()
+                    .height(84.dp)
+                    .background(
+                        Brush.verticalGradient(
+                            0f to Color.Transparent,
+                            1f to defaultBg.copy(alpha = 0.92f),
+                        ),
+                    ),
+            )
+        }
     }
 }
-}
 
-private fun readProviderHomeCache(
+private suspend fun readProviderHomeCache(
     context: android.content.Context,
     provider: ProviderExtension,
 ): ProviderHomeSection? = runCatching {
     val key = "${provider.source.author}:${provider.value}:${provider.version}"
-    val raw = context.getSharedPreferences("provider-home-cache", 0).getString(key, null) ?: return null
-    val json = JSONObject(raw)
+    val json = MomeFastCache.readHomeJson(context, key)
+        ?: context.getSharedPreferences("provider-home-cache", 0).getString(key, null)?.let { JSONObject(it) }?.also {
+            MomeFastCache.writeHomeJson(context, key, it)
+        }
+        ?: return null
     val catalogs = json.optJSONArray("catalogs") ?: JSONArray()
     val rows = (0 until catalogs.length()).mapNotNull { index ->
         val item = catalogs.optJSONObject(index) ?: return@mapNotNull null
@@ -361,7 +532,7 @@ private fun saveProviderHomeCache(context: android.content.Context, section: Pro
                 .put("posts", JSONArray().apply { catalog.posts.take(30).forEach { put(it.toJson()) } }))
         }
     })
-    context.getSharedPreferences("provider-home-cache", 0).edit().putString(key, json.toString()).apply()
+    MomeFastCache.writeHomeJson(context, key, json)
 }
 
 @Composable
@@ -387,11 +558,19 @@ internal fun ProviderContentScreen(
     onRelated: (ProviderContentRef) -> Unit,
     onStoryVisibilityChanged: (Boolean) -> Unit = {},
 ) {
-    var metadata by remember(item.provider.value, item.link) { mutableStateOf<Map<String, Any?>?>(null) }
+    var activeItem by remember(item.provider.value, item.link) { mutableStateOf(item) }
+    var metadata by remember(item.provider.value, item.link) {
+        mutableStateOf(manager.getMetaImmediate(item.provider, item.link))
+    }
     var error by remember(item.provider.value, item.link) { mutableStateOf("") }
+    var failoverNote by remember(item.provider.value, item.link) { mutableStateOf("") }
+    var episodeFailoverTried by remember(item.provider.value, item.link) { mutableStateOf(false) }
     var episodesByLink by remember(item.provider.value, item.link) { mutableStateOf(emptyMap<String, List<Map<String, Any?>>>()) }
     var metadataRequest by remember(item) { mutableIntStateOf(0) }
     var downloadTarget by remember(item) { mutableStateOf<StreamTarget?>(null) }
+    var downloadQualityFilter by remember(item) { mutableStateOf<String?>(null) }
+    var extendedDetails by remember(item.provider.value, item.link) { mutableStateOf<ExtendedDetails?>(null) }
+    var selectedDownloadQuality by remember(item.provider.value, item.link) { mutableStateOf("All") }
     var storyOpen by remember(item) { mutableStateOf(false) }
     LaunchedEffect(storyOpen) { onStoryVisibilityChanged(storyOpen) }
     DisposableEffect(item) { onDispose { onStoryVisibilityChanged(false) } }
@@ -401,158 +580,435 @@ internal fun ProviderContentScreen(
     val index = selectedIndex.takeIf { it in groups.indices } ?: 0
     val group = groups.getOrNull(index)
     val season = group?.seasonLink().orEmpty()
-    var episodeRequest by remember(item, season) { mutableIntStateOf(0) }
-    var episodeError by remember(item, season) { mutableStateOf("") }
-    LaunchedEffect(item, season, episodeRequest) {
-        if (season.isBlank() || season in episodesByLink) return@LaunchedEffect
+    val cachedEpisodesNow = remember(activeItem.provider.value, season, episodesByLink) {
+        episodesByLink[season] ?: if (season.isNotBlank()) manager.getEpisodesImmediate(activeItem.provider, season) else null
+    }
+    var episodeRequest by remember(activeItem, season) { mutableIntStateOf(0) }
+    var episodeError by remember(activeItem, season) { mutableStateOf("") }
+    LaunchedEffect(activeItem, season, episodeRequest) {
+        if (season.isBlank() || (season in episodesByLink && episodeRequest == 0)) return@LaunchedEffect
         episodeError = ""
         try {
-            val rows = manager.getEpisodes(item.provider, season)
+            val rows = manager.getEpisodes(activeItem.provider, season, forceRefresh = episodeRequest > 0)
             episodesByLink = episodesByLink + (season to rows)
         } catch (cancel: CancellationException) {
             throw cancel
         } catch (failure: Exception) {
+            ProviderFailover.markFailure(activeItem.provider)
+            if (!episodeFailoverTried) {
+                episodeFailoverTried = true
+                val metaInfo = metadata.orEmpty()
+                val titleCue = metaInfo.text("title").ifBlank { activeItem.title }
+                val yearCue = metaInfo.text("year").ifBlank { activeItem.post.text("year") }
+                val recovered = ProviderFailover.resolveFallbackContent(
+                    title = titleCue,
+                    year = yearCue,
+                    mediaType = "series",
+                    manager = manager,
+                    excludeProviders = setOf(activeItem.provider.value),
+                )
+                if (recovered != null) {
+                    activeItem = recovered.ref
+                    metadata = recovered.metadata
+                    episodesByLink = emptyMap()
+                    episodeError = ""
+                    failoverNote = "Auto-switched episodes to ${recovered.ref.provider.displayName}"
+                    return@LaunchedEffect
+                }
+                val imdbCue = metaInfo.text("imdbId").ifBlank { metaInfo.text("imdb_id") }.ifBlank { activeItem.post.text("imdbId") }
+                val tmdbCue = metaInfo.text("tmdbId").ifBlank { metaInfo.text("tmdb_id") }.ifBlank { activeItem.post.text("tmdbId") }
+                val universalGroup = ProviderFailover.buildUniversalBackupLinkGroup(imdbCue, tmdbCue, "series", titleCue)
+                if (universalGroup != null) {
+                    val base = metaInfo.toMutableMap()
+                    base["linkList"] = listOf(universalGroup)
+                    metadata = base
+                    episodeError = ""
+                    failoverNote = "Loaded Universal Backup Players (Play4u / 7Movies)"
+                    return@LaunchedEffect
+                }
+            }
             episodeError = failure.localizedMessage ?: "Could not load episodes."
         }
     }
-    val cards = remember(group, index, episodesByLink, metadata) {
-        group?.playableTargets(index, metadata?.text("type").orEmpty(), episodesByLink).orEmpty()
+    val effectiveEpisodesByLink = remember(episodesByLink, season, cachedEpisodesNow) {
+        if (season.isNotBlank() && season !in episodesByLink && cachedEpisodesNow != null) {
+            episodesByLink + (season to cachedEpisodesNow)
+        } else episodesByLink
     }
-    val storyIdentity = remember(item, metadata) {
-        val info = metadata.orEmpty()
-        val post = item.post
+    val cards = remember(group, index, effectiveEpisodesByLink, metadata) {
+        group?.playableTargets(index, metadata?.text("type").orEmpty(), effectiveEpisodesByLink).orEmpty()
+    }
+    val info = metadata.orEmpty()
+    val post = activeItem.post
+    val resolvedTitle = info.text("title").ifBlank { activeItem.title }
+    val resolvedYear = info.text("year").ifBlank { post.text("year") }
+    val resolvedImdb = info.text("imdbId").ifBlank { info.text("imdb_id") }.ifBlank { post.text("imdbId") }
+    val resolvedType = info.text("type").ifBlank { post.text("type") }.ifBlank { "movie" }
+    val resolvedGenres = info.genreLabels().ifEmpty { post.genreLabels() }
+    val resolvedRating = info.text("rating").ifBlank { post.text("rating") }
+    val storyIdentity = remember(activeItem, metadata) {
         TmdbStoryIdentity(
             tmdbId = info.text("tmdbId").ifBlank { info.text("tmdb_id") }
                 .ifBlank { post["tmdbId"]?.toString().orEmpty() }.ifBlank { post["tmdb_id"]?.toString().orEmpty() },
-            imdbId = info.text("imdbId").ifBlank { info.text("imdb_id") }
-                .ifBlank { post["imdbId"]?.toString().orEmpty() }.ifBlank { post["imdb_id"]?.toString().orEmpty() },
-            type = info.text("type").ifBlank { post["type"]?.toString().orEmpty() },
+            imdbId = resolvedImdb,
+            type = resolvedType,
         )
     }
-    val artwork = item.image.ifBlank {
-        metadata.orEmpty().text("poster").ifBlank { metadata.orEmpty().text("image") }
-            .ifBlank { metadata.orEmpty().text("background") }
+    val artwork = activeItem.image.ifBlank {
+        info.text("poster").ifBlank { info.text("image") }.ifBlank { info.text("background") }
     }
-    val playbackItem = if (artwork == item.image) item else item.copy(post = item.post + ("image" to artwork))
+    val playbackItem = if (artwork == activeItem.image) activeItem else activeItem.copy(post = activeItem.post + ("image" to artwork))
     val startPlayback: (StreamTarget) -> Unit = { target ->
-        openPlayer(ProviderWatchRequest(playbackItem, target, manager, groups, episodesByLink,
+        openPlayer(ProviderWatchRequest(playbackItem, target, manager, groups, effectiveEpisodesByLink,
             metadata?.text("type").orEmpty(), metadata?.text("synopsis").orEmpty(),
-            isSaved, onToggleSaved, onRelated))
+            isSaved, onToggleSaved, onRelated,
+            imdbId = resolvedImdb, tmdbId = storyIdentity.tmdbId, year = resolvedYear))
     }
 
     downloadTarget?.let { target ->
-        EpisodeDownloadPicker(playbackItem, target, manager) { downloadTarget = null }
+        EpisodeDownloadPicker(
+            item = playbackItem,
+            target = target,
+            manager = manager,
+            initialQualityFilter = downloadQualityFilter,
+        ) {
+            downloadTarget = null
+            downloadQualityFilter = null
+        }
     }
     LaunchedEffect(item, metadataRequest) {
         error = ""
-        try {
-            metadata = manager.getMeta(item.provider, item.link)
+        failoverNote = ""
+        if (metadataRequest > 0) ProviderFailover.resetHealth()
+        var primaryError = ""
+        val primaryMeta = try {
+            manager.getMeta(item.provider, item.link, forceRefresh = metadataRequest > 0)
         } catch (cancellation: CancellationException) {
             throw cancellation
         } catch (failure: Exception) {
-            error = failure.localizedMessage ?: "Could not load title details."
+            ProviderFailover.markFailure(item.provider)
+            primaryError = failure.localizedMessage ?: "Could not load title details."
+            null
+        }
+        val primaryLinks = primaryMeta?.let { it.rows("linkList").ifEmpty { it.rows("links") } }.orEmpty()
+        if (primaryMeta != null && primaryLinks.isNotEmpty()) {
+            ProviderFailover.markSuccess(item.provider)
+            activeItem = item
+            metadata = primaryMeta
+            return@LaunchedEffect
+        }
+
+        val seed = primaryMeta ?: metadata ?: emptyMap()
+        val lookupTitle = seed.text("title").ifBlank { item.title }
+        val lookupYear = seed.text("year").ifBlank { item.post.text("year") }
+        val lookupType = seed.text("type").ifBlank { item.post.text("type") }
+        val lookupImdb = seed.text("imdbId").ifBlank { seed.text("imdb_id") }
+            .ifBlank { item.post.text("imdbId") }.ifBlank { item.post.text("imdb_id") }
+        val lookupTmdb = seed.text("tmdbId").ifBlank { seed.text("tmdb_id") }
+            .ifBlank { item.post.text("tmdbId") }.ifBlank { item.post.text("tmdb_id") }
+
+        val recovered = ProviderFailover.resolveFallbackContent(
+            title = lookupTitle,
+            year = lookupYear,
+            mediaType = lookupType,
+            manager = manager,
+            excludeProviders = setOf(item.provider.value),
+        )
+        if (recovered != null) {
+            activeItem = recovered.ref
+            metadata = recovered.metadata
+            episodesByLink = emptyMap()
+            error = ""
+            failoverNote = "Auto-switched to ${recovered.ref.provider.displayName}"
+            return@LaunchedEffect
+        }
+
+        val universalGroup = ProviderFailover.buildUniversalBackupLinkGroup(
+            imdbId = lookupImdb,
+            tmdbId = lookupTmdb,
+            type = lookupType.ifBlank { "movie" },
+            title = lookupTitle,
+        )
+        if (universalGroup != null) {
+            val base = (primaryMeta ?: item.post).toMutableMap()
+            base["title"] = lookupTitle
+            if (lookupYear.isNotBlank()) base["year"] = lookupYear
+            if (lookupImdb.isNotBlank()) base["imdbId"] = lookupImdb
+            if (lookupTmdb.isNotBlank()) base["tmdbId"] = lookupTmdb
+            if (lookupType.isNotBlank()) base["type"] = lookupType
+            base["linkList"] = listOf(universalGroup)
+            metadata = base
+            error = ""
+            failoverNote = "Loaded Universal Backup Players (Play4u / 7Movies)"
+            return@LaunchedEffect
+        }
+
+        if (primaryMeta != null) {
+            metadata = primaryMeta
+        } else {
+            error = primaryError
         }
     }
-    val providerName = item.provider.displayName.ifBlank { item.provider.value }
+    val providerName = activeItem.provider.displayName.ifBlank { activeItem.provider.value }
     val detailsFailure = if (error.contains("no seasons", ignoreCase = true)) {
         "$providerName didn’t return any seasons for this show."
     } else {
         "$providerName couldn’t load details for this title. Try again in a moment."
     }
     Column(Modifier.fillMaxSize().background(MaterialTheme.colorScheme.background)) {
-        if (metadata == null) {
-            if (error.isBlank()) {
-                SynopsisSkeleton(onBack)
-            } else {
-                Column(Modifier.fillMaxSize().statusBarsPadding()) {
-                    PageHeader(item.title.ifBlank { "Title details" }, onBack)
-                    LibraryEmptyState(
-                        R.drawable.provider_refresh, "Couldn’t load title details", detailsFailure, Modifier.fillMaxSize(),
-                        action = { TextButton(onClick = { metadataRequest++ }) { Text("Retry") } },
-                    )
+        val backdrop = listOf("background", "image", "poster").firstNotNullOfOrNull { key ->
+            info.text(key).takeIf { it.startsWith("http") }
+        } ?: activeItem.image
+        val details = listOf(activeItem.provider.displayName, resolvedYear) + resolvedGenres +
+            listOfNotNull(resolvedRating.takeIf(String::isNotBlank)?.let { "$it Rating" })
+        val firstCard = cards.firstOrNull()
+        LaunchedEffect(activeItem.provider.value, firstCard?.link) {
+            val target = firstCard ?: return@LaunchedEffect
+            if (target.directMedia == null) {
+                manager.prefetchStreams(activeItem.provider, target.link, target.type)
+            }
+        }
+        val seriesMode = remember(resolvedType, groups) { isSeriesMetadata(resolvedType, groups) }
+        val seasonOptions = remember(seriesMode, groups) {
+            if (seriesMode) buildSeasonOptions(groups) else emptyList()
+        }
+        val activeSeasonIndex = remember(seasonOptions, index) {
+            seasonOptions.indexOfFirst { index in it.groupIndices }.coerceAtLeast(0)
+        }
+        val activeSeason = seasonOptions.getOrNull(activeSeasonIndex)
+        var episodeRangeIndex by remember(index) { mutableIntStateOf(0) }
+        val epBatchSize = 20
+        val episodeRanges = remember(cards.size) {
+            if (cards.size <= 16) emptyList()
+            else buildList {
+                add("All")
+                var start = 0
+                while (start < cards.size) {
+                    val end = (start + epBatchSize).coerceAtMost(cards.size)
+                    add("${start + 1}–$end")
+                    start = end
                 }
             }
         }
-        if (metadata != null) {
-            val info = metadata.orEmpty()
-            val backdrop = listOf("background", "image", "poster").firstNotNullOfOrNull { key ->
-                info.text(key).takeIf { it.startsWith("http") }
-            } ?: item.image
-            val details = listOf(item.provider.displayName, info.text("year")) + info.genreLabels() +
-                listOfNotNull(info.text("rating").takeIf(String::isNotBlank)?.let { "$it Rating" })
-            val firstCard = cards.firstOrNull()
+        val visibleStartIndex = remember(episodeRanges, episodeRangeIndex, cards.size) {
+            if (episodeRanges.isEmpty() || episodeRangeIndex == 0) 0
+            else ((episodeRangeIndex - 1) * epBatchSize).coerceIn(0, (cards.size - 1).coerceAtLeast(0))
+        }
+        val visibleCards = remember(cards, episodeRanges, episodeRangeIndex, visibleStartIndex) {
+            if (episodeRanges.isEmpty() || episodeRangeIndex == 0) cards
+            else cards.subList(visibleStartIndex, (visibleStartIndex + epBatchSize).coerceAtMost(cards.size))
+        }
+        val groupedDownloads = remember(groups, cards, effectiveEpisodesByLink, resolvedType) {
+            groupTargetsByQuality(groups, cards, effectiveEpisodesByLink, resolvedType)
+        }
+        val activeGroupQuality = group?.text("quality").orEmpty().ifBlank { group?.groupLabel(index).orEmpty() }
 
-            SynopsisPage(
-                artwork = backdrop,
-                title = info.text("title").ifBlank { item.title },
-                onBack = onBack,
-                fallbackArtwork = item.image,
-                logo = info.text("logo").ifBlank { item.post.text("logo") },
-                imdbId = info.text("imdbId").ifBlank { info.text("imdb_id") },
-                details = details,
-                onPlay = firstCard?.let { card -> { startPlayback(card) } },
-                playLabel = "Watch ${info.text("title").ifBlank { item.title }}",
-                secondaryAction = SynopsisAction(R.drawable.ic_explore, "Explore") { storyOpen = true },
-                saved = isSaved,
-                onSave = onToggleSaved,
-                onRefresh = { metadataRequest++ },
-                onExplore = { storyOpen = true },
-            ) { palette ->
-                item(key = "search-synopsis-content") {
-                    if (error.isNotBlank()) {
-                        Row(Modifier.fillMaxWidth().padding(horizontal = 20.dp), verticalAlignment = Alignment.CenterVertically) {
-                            Text(detailsFailure, Modifier.weight(1f), color = MomeMuted)
-                            TextButton(onClick = { metadataRequest++ }) { Text("Retry") }
-                        }
-                    }
-                    SynopsisExtendedDetails(
-                        title = info.text("title").ifBlank { item.title },
-                        imdbId = info.text("imdbId").ifBlank { info.text("imdb_id") },
-                        type = info.text("type").ifBlank { item.post.text("type") }.ifBlank { "movie" },
-                        year = info.text("year"),
-                        overview = info.text("synopsis").ifBlank { info.text("description") },
-                        palette = palette,
-                        trailerUrl = info.text("trailerUrl").takeIf { it.startsWith("http") },
-                        onTrailerPlay = { trailer ->
-                            startPlayback(StreamTarget("Trailer", trailer, "movie", directMedia = Source("Trailer", trailer)))
-                        },
-                    )
-                    Column(Modifier.padding(horizontal = 20.dp)) {
-                        Text("Links", Modifier.padding(top = 18.dp, bottom = 8.dp), color = MomeOnSurface,
-                            style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold)
-                        if (groups.isEmpty()) {
-                            Text("$providerName has no playable links for this title.", Modifier.padding(vertical = 12.dp), color = MomeMuted)
-                        } else {
-                            LinkGroupSelector(groups.mapIndexed { i, row -> row.groupLabel(i) }, index, palette) { selectedIndex = it }
-                        }
+        SynopsisPage(
+            artwork = backdrop,
+            title = resolvedTitle,
+            onBack = onBack,
+            fallbackArtwork = activeItem.image,
+            logo = info.text("logo").ifBlank { post.text("logo") },
+            imdbId = resolvedImdb,
+            details = details,
+            onPlay = firstCard?.let { card -> { startPlayback(card) } },
+            playLabel = "Watch $resolvedTitle",
+            onDownload = firstCard?.let { card ->
+                {
+                    downloadQualityFilter = null
+                    downloadTarget = card
+                }
+            },
+            secondaryAction = SynopsisAction(R.drawable.ic_explore, "Explore") { storyOpen = true },
+            saved = isSaved,
+            onSave = onToggleSaved,
+            onRefresh = { metadataRequest++ },
+            onExplore = { storyOpen = true },
+        ) { palette ->
+            item(key = "search-synopsis-content") {
+                if (error.isNotBlank()) {
+                    Row(Modifier.fillMaxWidth().padding(horizontal = 20.dp), verticalAlignment = Alignment.CenterVertically) {
+                        Text(detailsFailure, Modifier.weight(1f), color = MomeMuted)
+                        TextButton(onClick = { metadataRequest++ }) { Text("Retry") }
                     }
                 }
-                if (season.isNotBlank() && season !in episodesByLink) {
-                    item(key = "search-synopsis-episodes-loading") {
-                        if (episodeError.isBlank()) {
-                            SynopsisEpisodeSkeleton()
-                        } else {
-                            LibraryEmptyState(
-                                R.drawable.provider_refresh, "Couldn’t load episodes",
-                                "$providerName couldn’t load episodes for this season.", Modifier.fillMaxWidth(),
-                                action = { TextButton(onClick = { episodeRequest++ }) { Text("Retry episodes") } },
+                SynopsisExtendedDetails(
+                    title = resolvedTitle,
+                    imdbId = resolvedImdb,
+                    type = resolvedType,
+                    year = resolvedYear,
+                    overview = info.text("synopsis").ifBlank { info.text("description") }.ifBlank { post.text("synopsis") },
+                    palette = palette,
+                    trailerUrl = info.text("trailerUrl").takeIf { it.startsWith("http") },
+                    onTrailerPlay = { trailer ->
+                        startPlayback(StreamTarget("Trailer", trailer, "movie", directMedia = Source("Trailer", trailer)))
+                    },
+                    showExtendedSections = false,
+                    onDetailsReady = { extendedDetails = it },
+                )
+                Column(Modifier.padding(top = 14.dp, bottom = 6.dp)) {
+                    Row(
+                        Modifier.fillMaxWidth().padding(horizontal = 20.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text(
+                            if (seriesMode) "Seasons & Episodes" else "Watch · Streams",
+                            Modifier.weight(1f),
+                            color = MomeOnSurface,
+                            style = MaterialTheme.typography.titleLarge,
+                            fontWeight = FontWeight.Bold,
+                        )
+                        if (cards.isNotEmpty()) {
+                            Text(
+                                "${cards.size} ${if (seriesMode) "eps" else "links"}",
+                                color = palette.accent,
+                                style = MaterialTheme.typography.labelLarge,
+                                fontWeight = FontWeight.SemiBold,
                             )
                         }
                     }
-                } else if (group != null && cards.isEmpty()) {
-                    item(key = "search-synopsis-no-cards") {
+                    if (failoverNote.isNotBlank()) {
                         Text(
-                            if (season.isNotBlank()) "No episodes available for this season." else "No playable links in this group.",
-                            Modifier.padding(20.dp), color = MomeMuted,
+                            failoverNote,
+                            color = palette.accent,
+                            style = MaterialTheme.typography.labelMedium,
+                            modifier = Modifier.padding(horizontal = 20.dp, vertical = 4.dp),
+                        )
+                    }
+                    Spacer(Modifier.height(8.dp))
+                    when {
+                        metadata == null && error.isBlank() -> SynopsisEpisodeSkeleton()
+                        metadata == null -> Unit
+                        groups.isEmpty() -> Text(
+                            "$providerName has no playable links for this title.",
+                            Modifier.padding(horizontal = 20.dp, vertical = 12.dp),
+                            color = MomeMuted,
+                        )
+                        seriesMode && seasonOptions.isNotEmpty() -> {
+                            MochyPillChipRow(
+                                labels = seasonOptions.map { it.label },
+                                selectedIndex = activeSeasonIndex,
+                                palette = palette,
+                                onSelect = { sIdx ->
+                                    val chosen = seasonOptions.getOrNull(sIdx) ?: return@MochyPillChipRow
+                                    selectedIndex = chosen.groupIndices.firstOrNull() ?: 0
+                                    episodeRangeIndex = 0
+                                },
+                            )
+                            val variantIndices = activeSeason?.groupIndices.orEmpty()
+                            if (variantIndices.size > 1) {
+                                Spacer(Modifier.height(8.dp))
+                                MochyPillChipRow(
+                                    labels = variantIndices.map { gIdx ->
+                                        val g = groups[gIdx]
+                                        extractQualityTier("${g.text("quality")} ${g.groupLabel(gIdx)}")
+                                            .takeIf { it != "Direct" } ?: g.groupLabel(gIdx)
+                                    },
+                                    selectedIndex = variantIndices.indexOf(index).coerceAtLeast(0),
+                                    palette = palette,
+                                    onSelect = { vPos ->
+                                        selectedIndex = variantIndices.getOrNull(vPos) ?: index
+                                        episodeRangeIndex = 0
+                                    },
+                                )
+                            }
+                        }
+                        groups.size > 1 -> {
+                            MochyPillChipRow(
+                                labels = groups.mapIndexed { i, row -> row.groupLabel(i) },
+                                selectedIndex = index,
+                                palette = palette,
+                                onSelect = { selectedIndex = it },
+                            )
+                        }
+                    }
+                    if (episodeRanges.isNotEmpty()) {
+                        Spacer(Modifier.height(8.dp))
+                        MochyPillChipRow(
+                            labels = episodeRanges,
+                            selectedIndex = episodeRangeIndex,
+                            palette = palette,
+                            onSelect = { episodeRangeIndex = it },
                         )
                     }
                 }
-                items(cards, key = { it.link }) { card ->
-                    SynopsisLinkCard(card, group?.text("quality").orEmpty(), download = { downloadTarget = card }) { startPlayback(card) }
+            }
+            if (metadata != null && season.isNotBlank() && season !in effectiveEpisodesByLink) {
+                item(key = "search-synopsis-episodes-loading") {
+                    if (episodeError.isBlank()) {
+                        SynopsisEpisodeSkeleton()
+                    } else {
+                        LibraryEmptyState(
+                            R.drawable.provider_refresh, "Couldn’t load episodes",
+                            "$providerName couldn’t load episodes for this season.", Modifier.fillMaxWidth(),
+                            action = { TextButton(onClick = { episodeRequest++ }) { Text("Retry episodes") } },
+                        )
+                    }
                 }
-                item(key = "search-synopsis-cast") {
-                    val cast = remember(metadata) { providerCast(metadata?.get("cast")) }
-                    Column(Modifier.padding(horizontal = 20.dp)) { CastCards(cast) }
+            } else if (group != null && cards.isEmpty()) {
+                item(key = "search-synopsis-no-cards") {
+                    Text(
+                        if (season.isNotBlank()) "No episodes available for this season." else "No playable links in this group.",
+                        Modifier.padding(20.dp), color = MomeMuted,
+                    )
+                }
+            }
+            itemsIndexed(visibleCards, key = { _, card -> card.link }) { pos, card ->
+                MochyEpisodeCard(
+                    target = card,
+                    episodeIndex = visibleStartIndex + pos,
+                    fallbackArtwork = activeItem.image,
+                    groupQuality = activeGroupQuality,
+                    palette = palette,
+                    isSeries = seriesMode || season.isNotBlank(),
+                    onPlay = { startPlayback(card) },
+                    onDownload = {
+                        downloadQualityFilter = null
+                        downloadTarget = card
+                    },
+                    modifier = Modifier.animateItem(),
+                )
+            }
+            if (groupedDownloads.isNotEmpty()) {
+                item(key = "search-downloads-by-quality") {
+                    MochyDownloadQualitySection(
+                        groupedByQuality = groupedDownloads,
+                        selectedQuality = selectedDownloadQuality,
+                        onSelectQuality = { selectedDownloadQuality = it },
+                        palette = palette,
+                        onDownloadItem = { entry, tier ->
+                            if (entry.isEmbedOnly) {
+                                startPlayback(entry.target)
+                            } else {
+                                downloadQualityFilter = tier.takeIf { it != "Direct" && it != "Embed" }
+                                downloadTarget = entry.target
+                            }
+                        },
+                    )
+                }
+            }
+            item(key = "search-synopsis-cast") {
+                val mergedCast = remember(metadata, extendedDetails) {
+                    val fromProvider = providerCast(metadata?.get("cast"))
+                    val fromExtended = extendedDetails?.cast.orEmpty()
+                    val byKey = LinkedHashMap<String, CastMember>()
+                    (fromExtended + fromProvider).forEach { member ->
+                        val k = member.name.trim().lowercase()
+                        val existing = byKey[k]
+                        if (existing == null || (existing.portrait == null && member.portrait != null)) {
+                            byKey[k] = member
+                        }
+                    }
+                    byKey.values.toList()
+                }
+                Column(Modifier.padding(horizontal = 20.dp)) {
+                    CastCards(mergedCast)
+                    extendedDetails?.let { detailsObj ->
+                        StructuredInformationCard(detailsObj, palette)
+                        if (detailsObj.wikipediaExtract.isNotBlank()) {
+                            WikipediaArticleCard(detailsObj.wikipediaExtract, detailsObj.wikipediaTitle, palette)
+                        }
+                    }
                 }
             }
         }
@@ -613,6 +1069,9 @@ internal class ProviderWatchRequest(
     val save: () -> Unit,
     val related: (ProviderContentRef) -> Unit,
     val restoreDetails: Boolean = false,
+    val imdbId: String = "",
+    val tmdbId: String = "",
+    val year: String = "",
 )
 
 @Composable
@@ -625,13 +1084,33 @@ internal fun ProviderWatchScreen(request: ProviderWatchRequest, close: () -> Uni
     var groups by remember { mutableStateOf(request.groups) }
     var synopsis by remember { mutableStateOf(request.synopsis) }
     var episodes by remember { mutableStateOf(request.loadedEpisodes) }
-    val resumeKey = "provider:${provider.source.author}:${provider.value}:${selected.link}"
-    var source by remember(selected, retry) {
-        mutableStateOf(Source(selected.title, "", resumeKey = resumeKey, mediaTitle = selected.title))
+    val effectiveImdb = remember(request, item) {
+        request.imdbId.ifBlank { item.post.text("imdbId") }.ifBlank { item.post.text("imdb_id") }
     }
-    var status by remember(selected, retry) { mutableStateOf("Finding streams…") }
-    var resolving by remember(selected, retry) { mutableStateOf(true) }
+    val effectiveTmdb = remember(request, item) {
+        request.tmdbId.ifBlank { item.post.text("tmdbId") }.ifBlank { item.post.text("tmdb_id") }
+    }
+    val effectiveYear = remember(request, item) {
+        request.year.ifBlank { item.post.text("year") }
+    }
+    var exhaustedProviders by remember(selected, retry) { mutableStateOf(setOf(provider.value)) }
+    var activeProviderLabel by remember(selected, retry) { mutableStateOf(provider.displayName) }
+    val resumeKey = "provider:${provider.source.author}:${provider.value}:${selected.link}"
+    val cachedSource = remember(selected, retry) {
+        if (retry == 0 && (!request.restoreDetails || selected != request.initial)) {
+            resolveCachedEpisode(provider, selected, manager)
+        } else null
+    }
+    var source by remember(selected, retry) {
+        mutableStateOf(cachedSource ?: Source(selected.title, "", resumeKey = resumeKey, mediaTitle = selected.title))
+    }
+    var status by remember(selected, retry) { mutableStateOf(if (cachedSource != null) "" else "Finding streams…") }
+    var resolving by remember(selected, retry) { mutableStateOf(cachedSource == null) }
     LaunchedEffect(selected, retry) {
+        if (cachedSource != null && retry == 0) {
+            resolving = false
+            return@LaunchedEffect
+        }
         try {
             var target = selected
             if (request.restoreDetails && selected == request.initial) {
@@ -654,7 +1133,15 @@ internal fun ProviderWatchScreen(request: ProviderWatchRequest, close: () -> Uni
                 }
                 if (refreshed != null) target = refreshed
             }
-            source = resolveEpisode(provider, target, manager) { status = it }
+            source = resolveEpisode(
+                provider = provider,
+                target = target,
+                manager = manager,
+                title = item.title,
+                year = effectiveYear,
+                imdbId = effectiveImdb,
+                tmdbId = effectiveTmdb,
+            ) { status = it }
             status = ""
         } catch (cancel: CancellationException) {
             throw cancel
@@ -687,10 +1174,24 @@ internal fun ProviderWatchScreen(request: ProviderWatchRequest, close: () -> Uni
             all.filter { it.group == selected.group }.ifEmpty { all }
         else all
     }
+    LaunchedEffect(source.url.isNotBlank(), selected, choices) {
+        if (source.url.isBlank()) return@LaunchedEffect
+        val idx = choices.indexOfFirst { it.link == selected.link }
+        val nextTarget = if (idx >= 0) choices.getOrNull(idx + 1) else null
+        if (nextTarget != null && nextTarget.directMedia == null) {
+            manager.prefetchStreams(provider, nextTarget.link, nextTarget.type)
+        }
+    }
     var saved by remember { mutableStateOf(request.saved) }
-    WatchScreen(source = source, close = close, changeSource = { source = it }, status = status,
+    val resolvedWatchSource = remember(source, choices, selected) {
+        val directSiblings = if (selected.directMedia != null && source.alternatives.isEmpty()) {
+            choices.mapNotNull { it.directMedia }.distinctBy { it.url to it.headers }
+        } else emptyList()
+        if (directSiblings.size > 1) source.copy(alternatives = directSiblings) else source
+    }
+    WatchScreen(source = resolvedWatchSource, close = close, changeSource = { source = it }, status = status,
         resolving = resolving, retryExtraction = { retry++ }, title = item.title,
-        provider = provider.displayName, art = item.image, synopsis = synopsis,
+        provider = activeProviderLabel, art = item.image, synopsis = synopsis,
         saved = saved, onSave = { request.save(); saved = !saved }, choices = choices,
         current = selected, select = { selected = it },
         loadRelated = if (choices.size <= 1) suspend {
@@ -701,44 +1202,109 @@ internal fun ProviderWatchScreen(request: ProviderWatchRequest, close: () -> Uni
                 .distinctBy { it.link }.take(15)
         } else null,
         onRelated = { close(); request.related(it) },
+        onExhausted = {
+            val batch = ProviderFailover.resolveFallbackStreams(
+                title = item.title,
+                year = effectiveYear,
+                targetTitle = selected.title,
+                targetType = selected.type.ifBlank { request.type },
+                imdbId = effectiveImdb,
+                tmdbId = effectiveTmdb,
+                manager = manager,
+                excludeProviders = exhaustedProviders,
+                onStatus = { status = it },
+            )
+            if (batch.sources.isNotEmpty()) {
+                batch.providerValue?.let { exhaustedProviders = exhaustedProviders + it }
+                if (batch.providerName.isNotBlank()) activeProviderLabel = batch.providerName
+                status = ""
+                val first = batch.sources.first()
+                first.copy(
+                    resumeKey = resumeKey,
+                    mediaTitle = selected.title,
+                    alternatives = batch.sources,
+                )
+            } else {
+                null
+            }
+        },
         resumeMedia = remember(item, selected) {
             ResumeMedia.Provider(item, selected.title, selected.link, selected.type, selected.group, selected.directMedia?.type)
         })
 }
 
+private fun resolveCachedEpisode(
+    provider: ProviderExtension,
+    target: StreamTarget,
+    manager: NativeProviderManager,
+): Source? {
+    val resumeKey = "provider:${provider.source.author}:${provider.value}:${target.link}"
+    target.directMedia?.let { media ->
+        return media.copy(resumeKey = resumeKey, mediaTitle = target.title)
+    }
+    val raw = manager.getStreamsImmediate(provider, target.link) ?: return null
+    val streams = ProviderFailover.toPlayableSources(provider.displayName, raw, target.link)
+    val preferred = streams.firstOrNull() ?: return null
+    return preferred.copy(resumeKey = resumeKey, mediaTitle = target.title, alternatives = streams)
+}
+
 internal suspend fun resolveEpisode(
-    provider: ProviderExtension, target: StreamTarget, manager: NativeProviderManager,
+    provider: ProviderExtension,
+    target: StreamTarget,
+    manager: NativeProviderManager,
+    title: String = target.title,
+    year: String = "",
+    imdbId: String = "",
+    tmdbId: String = "",
     onStatus: (String) -> Unit,
 ): Source {
     val resumeKey = "provider:${provider.source.author}:${provider.value}:${target.link}"
     target.directMedia?.let { media ->
         return media.copy(resumeKey = resumeKey, mediaTitle = target.title)
     }
-    val providers = listOf(provider) + manager.repository.installedProviders().filterNot {
-        it.value == provider.value && it.source.author == provider.source.author
-    }
+    onStatus("Finding streams on ${provider.displayName}…")
     var failure = "No streams available for this link."
-    for (candidate in providers) {
-        onStatus("Finding streams on ${candidate.displayName}…")
-        try {
-            val streams = manager.getStreams(candidate, target.link, target.type).mapIndexed { index, row ->
-                val stream = row.asSource(index, target.link)
-                stream.copy(label = "${candidate.displayName} · ${stream.label}")
-            }.filter { Uri.parse(it.url).scheme?.lowercase() in setOf("http", "https", "magnet") }
-                .distinctBy { it.url to it.headers }
-                .sortedBy { it.isTorrent }
-            android.util.Log.i("MomePlayback", "Extractor ${candidate.value} returned ${streams.size} playable candidates")
-            if (streams.isEmpty()) continue
-            val preferred = streams.first()
-            return preferred.copy(
-                resumeKey = resumeKey,
-                mediaTitle = target.title, alternatives = streams,
-            )
-        } catch (cancel: CancellationException) {
-            throw cancel
-        } catch (e: Exception) {
-            failure = e.localizedMessage ?: failure
-        }
+    val primaryStreams = try {
+        val raw = withTimeoutOrNull(8_500L) {
+            manager.getStreams(provider, target.link, target.type)
+        }.orEmpty()
+        ProviderFailover.toPlayableSources(provider.displayName, raw, target.link)
+    } catch (cancel: CancellationException) {
+        throw cancel
+    } catch (e: Exception) {
+        failure = e.localizedMessage ?: failure
+        emptyList()
+    }
+    android.util.Log.i("MomePlayback", "Primary extractor ${provider.value} returned ${primaryStreams.size} playable candidates")
+    if (primaryStreams.isNotEmpty()) {
+        ProviderFailover.markSuccess(provider)
+        val preferred = primaryStreams.first()
+        return preferred.copy(
+            resumeKey = resumeKey,
+            mediaTitle = target.title,
+            alternatives = primaryStreams,
+        )
+    }
+
+    ProviderFailover.markFailure(provider)
+    val backupBatch = ProviderFailover.resolveFallbackStreams(
+        title = title.ifBlank { target.title },
+        year = year,
+        targetTitle = target.title,
+        targetType = target.type,
+        imdbId = imdbId,
+        tmdbId = tmdbId,
+        manager = manager,
+        excludeProviders = setOf(provider.value),
+        onStatus = onStatus,
+    )
+    if (backupBatch.sources.isNotEmpty()) {
+        val preferred = backupBatch.sources.first()
+        return preferred.copy(
+            resumeKey = resumeKey,
+            mediaTitle = target.title,
+            alternatives = backupBatch.sources,
+        )
     }
     error(failure)
 }
@@ -749,48 +1315,4 @@ private fun Map<String, Any?>.rows(key: String): List<Map<String, Any?>> =
 private fun Any?.asProviderMap(): Map<String, Any?>? = (this as? Map<*, *>)?.entries?.associate { it.key.toString() to it.value }
 
 private fun Map<String, Any?>.text(key: String): String = this[key]?.toString()?.takeUnless { it == "null" }.orEmpty()
-
-private fun Map<String, Any?>.asSource(index: Int, baseUrl: String): Source {
-    val rawLink = text("link").ifBlank { text("url") }.ifBlank { text("uri") }.ifBlank { text("streamUrl") }.ifBlank { text("sourceLink") }
-    val link = normalizeProviderUrl(rawLink, baseUrl)
-    val headers = (this["headers"] as? Map<*, *>)?.entries
-        ?.associate { it.key.toString() to it.value.toString() }.orEmpty()
-    val subtitles = (this["subtitles"] as? List<*>)?.mapNotNull { item ->
-        val subtitle = item.asProviderMap() ?: return@mapNotNull null
-        val uri = normalizeProviderUrl(subtitle.text("uri").ifBlank { subtitle.text("url") }.ifBlank { subtitle.text("link") }, baseUrl)
-        if (uri.isBlank()) null else SourceSubtitle(
-            title = subtitle.text("title").ifBlank { "Subtitle" },
-            language = subtitle.text("language"),
-            mimeType = subtitle.text("type").ifBlank { subtitle.text("mimeType") },
-            url = uri,
-        )
-    }.orEmpty()
-    val label = listOf(
-        text("server").ifBlank { text("provider") }.ifBlank { text("source") },
-        text("quality").takeIf { it.isNotBlank() }?.let { quality ->
-            if (quality.endsWith("p", true) || quality.any { !it.isDigit() }) quality else "${quality}p"
-        },
-        text("tag"),
-    )
-        .filter { !it.isNullOrBlank() }.joinToString(" · ").ifBlank { "Stream ${index + 1}" }
-    val streamType = text("type").ifBlank {
-        when {
-            link.substringBefore('?').endsWith(".m3u8", true) -> "hls"
-            link.substringBefore('?').endsWith(".mpd", true) -> "dash"
-            else -> ""
-        }
-    }
-    return Source(label, link, headers, subtitles, streamType)
-}
-
-private fun normalizeProviderUrl(value: String, baseUrl: String): String = runCatching {
-    val trimmed = value.trim()
-    when {
-        trimmed.isBlank() -> ""
-        trimmed.startsWith("//") -> "https:$trimmed"
-        trimmed.startsWith("data:", true) -> trimmed
-        trimmed.startsWith("http://", true) || trimmed.startsWith("https://", true) -> trimmed
-        else -> java.net.URI(baseUrl).resolve(trimmed).toString()
-    }
-}.getOrDefault(value.trim())
 

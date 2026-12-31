@@ -24,9 +24,14 @@ import java.util.concurrent.TimeUnit
 
 /** Public-network transport with provider-isolated cookies and redirect validation. */
 internal object ProviderHttp {
-    private val permits = Semaphore(8)
+    private val permits = Semaphore(16)
     private val sessions = java.util.concurrent.ConcurrentHashMap<String, ProviderSession>()
     private val baseClient: OkHttpClient = OkHttpClient.Builder()
+        .dispatcher(okhttp3.Dispatcher().apply {
+            maxRequests = 64
+            maxRequestsPerHost = 12
+        })
+        .connectionPool(okhttp3.ConnectionPool(16, 5, TimeUnit.MINUTES))
         .proxy(Proxy.NO_PROXY)
         .dns(object : Dns {
             override fun lookup(hostname: String): List<InetAddress> {
@@ -37,7 +42,9 @@ internal object ProviderHttp {
                 return addresses
             }
         })
-        .callTimeout(30, TimeUnit.SECONDS)
+        .connectTimeout(6, TimeUnit.SECONDS)
+        .readTimeout(12, TimeUnit.SECONDS)
+        .callTimeout(20, TimeUnit.SECONDS)
         .followRedirects(false)
         .followSslRedirects(false)
         .build()

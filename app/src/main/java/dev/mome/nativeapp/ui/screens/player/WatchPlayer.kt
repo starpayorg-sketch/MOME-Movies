@@ -49,9 +49,10 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
-private const val SOURCE_STALL_TIMEOUT_MS = 30_000L
+private const val SOURCE_STALL_TIMEOUT_MS = 11_000L
 
 // Render on the activity window so video, system bars and PiP share one surface.
 private typealias PlayerLayer = @Composable () -> Unit
@@ -169,6 +170,7 @@ internal fun WatchScreen(
     select: (StreamTarget) -> Unit,
     loadRelated: (suspend () -> List<ProviderContentRef>)?,
     onRelated: (ProviderContentRef) -> Unit,
+    onExhausted: (suspend () -> Source?)? = null,
     resumeMedia: dev.mome.nativeapp.ResumeMedia? = null,
 ) {
     val activity = LocalActivity.current as ComponentActivity
@@ -207,6 +209,9 @@ internal fun WatchScreen(
     var boost by remember { mutableStateOf(false) }
     var buffering by remember(source, attempt) { mutableStateOf(true) }
     var failure by remember(source, attempt) { mutableStateOf("") }
+    var exhausting by remember(source.resumeKey, attempt) { mutableStateOf(false) }
+    var exhaustionStatus by remember(source.resumeKey, attempt) { mutableStateOf("") }
+    var exhaustionHops by remember(source.resumeKey, attempt) { mutableIntStateOf(0) }
     val tried =
         remember(source.resumeKey, attempt) { mutableSetOf<Pair<String, Map<String, String>>>() }
     var prepared by
@@ -214,32 +219,74 @@ internal fun WatchScreen(
     val currentIndex = choices.indexOfFirst { it.link == current?.link }
     val next = if (currentIndex >= 0) choices.getOrNull(currentIndex + 1) else null
     val previous = choices.getOrNull(currentIndex - 1)
-    fun switchTo(other: Source) {
+    fun switchTo(other: Source, nextAlternatives: List<Source> = source.alternatives) {
         engine?.currentPosition?.takeIf { it > 0 }?.let { pendingSeek = it }
         menu = null
+        failure = ""
+        exhausting = false
+        exhaustionStatus = ""
         changeSource(
             other.copy(
                 resumeKey = source.resumeKey,
                 mediaTitle = source.mediaTitle,
-                alternatives = source.alternatives,
+                alternatives = nextAlternatives,
             )
         )
     }
     fun failed(message: String) {
+        if (exhausting) return
         if (!tried.add(source.url to source.headers)) return
         val fallback = source.alternatives.firstOrNull { (it.url to it.headers) !in tried }
         android.util.Log.i(
             "MomePlayback",
-            "Source failed, tried ${tried.size} of ${source.alternatives.size}; fallback available: ${fallback != null}",
+            "Source failed ($message), tried ${tried.size} of ${source.alternatives.size}; fallback available: ${fallback != null}",
         )
-        if (fallback != null) switchTo(fallback)
-        else {
+        if (fallback != null) {
+            switchTo(fallback)
+            return
+        }
+        val recover = onExhausted
+        if (recover != null && exhaustionHops < 4) {
+            exhaustionHops++
+            exhausting = true
+            failure = ""
+            exhaustionStatus = "Server failed — finding backup stream…"
+            engine?.pause()
+            motionScope.launch {
+                val recovered = try {
+                    recover()
+                } catch (cancel: CancellationException) {
+                    throw cancel
+                } catch (_: Exception) {
+                    null
+                }
+                val fresh = recovered?.takeIf { it.url.isNotBlank() && (it.url to it.headers) !in tried }
+                    ?: recovered?.alternatives?.firstOrNull { it.url.isNotBlank() && (it.url to it.headers) !in tried }
+                if (fresh != null && recovered != null) {
+                    val pool = (listOf(fresh) + recovered.alternatives).distinctBy { it.url to it.headers }
+                    switchTo(fresh, pool)
+                } else {
+                    exhausting = false
+                    exhaustionStatus = ""
+                    failure = message
+                    buffering = false
+                }
+            }
+        } else {
             engine?.pause()
             failure = message
             buffering = false
         }
     }
     val failLatest by rememberUpdatedState<(String) -> Unit> { message -> failed(message) }
+    LaunchedEffect(prepared?.url, prepared?.headers, buffering, exhausting, failure, attempt) {
+        val currentPrepared = prepared ?: return@LaunchedEffect
+        if (!currentPrepared.type.equals("embed", ignoreCase = true) || !buffering || exhausting || failure.isNotEmpty()) {
+            return@LaunchedEffect
+        }
+        delay(SOURCE_STALL_TIMEOUT_MS)
+        failLatest("Embed server timed out")
+    }
     LaunchedEffect(source, attempt) {
         if (!source.isTorrent) return@LaunchedEffect
         val torrents = NativeTorrentManager(activity)
@@ -604,14 +651,33 @@ internal fun WatchScreen(
                                 onClosePlayer = ::back,
                             )
                         } else if (isEmbed) {
-                            if (buffering && message.isEmpty()) {
-                                CircularProgressIndicator(
-                                    modifier = Modifier.size(30.dp),
-                                    strokeWidth = 2.5.dp,
-                                    color = Color.White.copy(alpha = 0.88f),
-                                )
+                            val activeMessage = if (exhausting) "" else message
+                            val effectiveEmbedStatus = exhaustionStatus.ifBlank { if (resolving) status else "" }
+                            if ((buffering || exhausting) && activeMessage.isEmpty()) {
+                                Column(
+                                    modifier = Modifier.align(Alignment.Center),
+                                    horizontalAlignment = Alignment.CenterHorizontally,
+                                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                                ) {
+                                    CircularProgressIndicator(
+                                        modifier = Modifier.size(30.dp),
+                                        strokeWidth = 2.5.dp,
+                                        color = Color.White.copy(alpha = 0.88f),
+                                    )
+                                    if (effectiveEmbedStatus.isNotBlank()) {
+                                        Text(
+                                            effectiveEmbedStatus,
+                                            color = Color.White.copy(alpha = 0.9f),
+                                            fontSize = 12.sp,
+                                            modifier = Modifier
+                                                .clip(RoundedCornerShape(50))
+                                                .background(Color.Black.copy(alpha = 0.65f))
+                                                .padding(horizontal = 12.dp, vertical = 4.dp),
+                                        )
+                                    }
+                                }
                             }
-                            if (message.isNotEmpty()) {
+                            if (activeMessage.isNotEmpty()) {
                                 Column(
                                     modifier = Modifier
                                         .align(Alignment.Center)
@@ -622,10 +688,13 @@ internal fun WatchScreen(
                                     horizontalAlignment = Alignment.CenterHorizontally,
                                     verticalArrangement = Arrangement.spacedBy(8.dp),
                                 ) {
-                                    Text(message, color = Color.White, fontSize = 13.sp)
+                                    Text(activeMessage, color = Color.White, fontSize = 13.sp)
                                     TextButton(onClick = {
                                         tried.clear()
                                         failure = ""
+                                        exhaustionHops = 0
+                                        exhausting = false
+                                        exhaustionStatus = ""
                                         if (retryExtraction != null) retryExtraction() else attempt++
                                     }) { Text("Retry") }
                                 }
@@ -656,6 +725,25 @@ internal fun WatchScreen(
                                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                                     verticalAlignment = Alignment.CenterVertically,
                                 ) {
+                                    if (source.alternatives.size > 1 || onExhausted != null) {
+                                        Row(
+                                            modifier = Modifier
+                                                .clip(RoundedCornerShape(50))
+                                                .background(Color.Black.copy(alpha = 0.62f))
+                                                .border(0.75.dp, Color.White.copy(alpha = 0.22f), RoundedCornerShape(50))
+                                                .clickable { failed("Switched to next server") }
+                                                .padding(horizontal = 11.dp, vertical = 6.dp),
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(5.dp),
+                                        ) {
+                                            Text(
+                                                "Next backup",
+                                                color = Color.White,
+                                                fontSize = 11.sp,
+                                                fontWeight = FontWeight.SemiBold,
+                                            )
+                                        }
+                                    }
                                     if (source.alternatives.size > 1) {
                                         Row(
                                             modifier = Modifier
@@ -703,7 +791,7 @@ internal fun WatchScreen(
                             VideoOverlay(
                                 player = engine,
                                 playing = playing,
-                                buffering = buffering && message.isEmpty(),
+                                buffering = (buffering || exhausting) && (exhausting || message.isEmpty()),
                                 fullscreen = fullscreen || portraitStage,
                                 speed = speed,
                                 resize = resize,
@@ -712,10 +800,12 @@ internal fun WatchScreen(
                                 buffered = buffered,
                                 boost = boost,
                                 menuOpen = menu != null || showCastSheet,
-                                error = message,
-                                status = if (resolving) status
-                                else if (source.isTorrent && prepared == null) "Preparing torrent…"
-                                else "",
+                                error = if (exhausting) "" else message,
+                                status = exhaustionStatus.ifBlank {
+                                    if (resolving) status
+                                    else if (source.isTorrent && prepared == null) "Preparing torrent…"
+                                    else ""
+                                },
                                 canPip = canPip && !audioOnly && engine != null,
                                 title = title,
                                 subtitle = watchSubtitle,
@@ -769,6 +859,9 @@ internal fun WatchScreen(
                                 onRetry = {
                                     tried.clear()
                                     failure = ""
+                                    exhaustionHops = 0
+                                    exhausting = false
+                                    exhaustionStatus = ""
                                     if (retryExtraction != null) retryExtraction() else attempt++
                                 },
                             )

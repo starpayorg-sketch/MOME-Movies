@@ -93,8 +93,18 @@ internal fun setMomeAgslUniform(shader: Any?, name: String, v1: Float, v2: Float
 }
 
 @RequiresApi(33)
+internal fun setMomeAgslUniform(shader: Any?, name: String, v1: Float, v2: Float, v3: Float) {
+    (shader as? android.graphics.RuntimeShader)?.setFloatUniform(name, v1, v2, v3)
+}
+
+@RequiresApi(33)
 internal fun setMomeAgslUniform(shader: Any?, name: String, v1: Float, v2: Float, v3: Float, v4: Float) {
     (shader as? android.graphics.RuntimeShader)?.setFloatUniform(name, v1, v2, v3, v4)
+}
+
+@RequiresApi(33)
+internal fun setMomeAgslColorUniform(shader: Any?, name: String, colorInt: Int) {
+    (shader as? android.graphics.RuntimeShader)?.setColorUniform(name, colorInt)
 }
 
 @RequiresApi(33)
@@ -116,6 +126,28 @@ internal fun momeBlurEffect(radius: Float): android.graphics.RenderEffect =
 @RequiresApi(31)
 internal fun momeChainEffect(outer: android.graphics.RenderEffect, inner: android.graphics.RenderEffect): android.graphics.RenderEffect =
     android.graphics.RenderEffect.createChainEffect(outer, inner)
+
+private val cachedComposeBlurs = java.util.concurrent.ConcurrentHashMap<Int, RenderEffect>()
+
+internal fun momeCachedBlurEffect(radius: Float, tileMode: Shader.TileMode = Shader.TileMode.CLAMP): RenderEffect? {
+    if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S || radius <= 0.5f) return null
+    val capped = if (Build.VERSION.SDK_INT <= 34) radius.coerceAtMost(54f) else radius
+    val quant = when {
+        capped <= 16f -> 0.5f
+        capped <= 32f -> 1f
+        else -> 2f
+    }
+    val step = (capped / quant).roundToInt().coerceAtLeast(1)
+    val key = step * 100 + (quant * 10).toInt() + tileMode.ordinal
+    return cachedComposeBlurs.getOrPut(key) {
+        val r = step * quant
+        momePlatformCachedBlur(r, tileMode).asComposeRenderEffect()
+    }
+}
+
+@RequiresApi(31)
+private fun momePlatformCachedBlur(radius: Float, tileMode: Shader.TileMode): android.graphics.RenderEffect =
+    android.graphics.RenderEffect.createBlurEffect(radius, radius, tileMode)
 
 // ---------------------------------------------------------------------------
 // Frosted Chrome Constants & Anti-Banding Seeded Grain

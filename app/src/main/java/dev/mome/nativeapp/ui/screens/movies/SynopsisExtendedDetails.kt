@@ -27,6 +27,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import dev.mome.nativeapp.MomeFastCache
 import dev.mome.nativeapp.Movie
 import dev.mome.nativeapp.R
 import kotlinx.coroutines.CancellationException
@@ -34,11 +35,11 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
+import okhttp3.Request
 import org.json.JSONArray
 import org.json.JSONObject
-import java.net.HttpURLConnection
-import java.net.URL
-import javax.net.ssl.HttpsURLConnection
+import java.util.concurrent.TimeUnit
 
 internal data class ExtendedDetails(
     val title: String,
@@ -74,26 +75,109 @@ internal data class ExtendedDetails(
 )
 
 private object ExtendedDetailsCache {
-    val cache = LruCache<String, ExtendedDetails>(64)
+    val cache = LruCache<String, ExtendedDetails>(128)
 }
 
-private fun httpGet(urlStr: String, headers: Map<String, String> = emptyMap(), timeoutMs: Int = 5000): String? = runCatching {
-    val url = URL(urlStr)
-    val conn = (if (url.protocol == "https") url.openConnection() as HttpsURLConnection else url.openConnection() as HttpURLConnection).apply {
-        connectTimeout = timeoutMs
-        readTimeout = timeoutMs
-        instanceFollowRedirects = true
-        setRequestProperty("User-Agent", "Sadify/1.0 (Android; native)")
-        setRequestProperty("Accept", "application/json, text/plain, */*")
-        headers.forEach { (k, v) -> setRequestProperty(k, v) }
+private fun httpGet(urlStr: String, headers: Map<String, String> = emptyMap(), timeoutMs: Int = 4500): String? = runCatching {
+    val client = if (timeoutMs == 4500) {
+        MomeFastCache.sharedHttpClient
+    } else {
+        MomeFastCache.sharedHttpClient.newBuilder()
+            .callTimeout(timeoutMs.toLong(), TimeUnit.MILLISECONDS)
+            .build()
     }
-    try {
-        if (conn.responseCode in 200..299) {
-            conn.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
-        } else null
-    } finally {
-        conn.disconnect()
+    val req = Request.Builder()
+        .url(urlStr)
+        .header("User-Agent", "Sadify/1.0 (Android; native)")
+        .header("Accept", "application/json, text/plain, */*")
+        .apply { headers.forEach { (k, v) -> header(k, v) } }
+        .build()
+    client.newCall(req).execute().use { resp ->
+        if (resp.isSuccessful) resp.body?.string() else null
     }
+}.getOrNull()
+
+private fun ExtendedDetails.toCacheJson(): JSONObject = JSONObject()
+    .put("title", title)
+    .put("year", year)
+    .put("type", type)
+    .put("overview", overview)
+    .put("director", director)
+    .put("writers", writers)
+    .put("producers", producers)
+    .put("studio", studio)
+    .put("network", network)
+    .put("certification", certification)
+    .put("runtime", runtime)
+    .put("budget", budget)
+    .put("revenue", revenue)
+    .put("country", country)
+    .put("language", language)
+    .put("imdbRating", imdbRating)
+    .put("tomatoRating", tomatoRating)
+    .put("simklRating", simklRating)
+    .put("streamingProviders", JSONArray(streamingProviders))
+    .put("genres", JSONArray(genres))
+    .put("cast", JSONArray().apply {
+        cast.forEach { member ->
+            put(JSONObject().put("name", member.name).put("portrait", member.portrait.orEmpty()).put("role", member.role.orEmpty()))
+        }
+    })
+    .put("wikipediaExtract", wikipediaExtract)
+    .put("wikipediaTitle", wikipediaTitle)
+    .put("wikidataId", wikidataId)
+    .put("imdbId", imdbId)
+    .put("tmdbId", tmdbId)
+    .put("simklSlug", simklSlug)
+    .put("logoUrl", logoUrl)
+    .put("trailerUrl", trailerUrl)
+    .put("status", status)
+
+private fun parseExtendedCacheJson(raw: String): ExtendedDetails? = runCatching {
+    val obj = JSONObject(raw)
+    val providersArr = obj.optJSONArray("streamingProviders") ?: JSONArray()
+    val genresArr = obj.optJSONArray("genres") ?: JSONArray()
+    val castArr = obj.optJSONArray("cast") ?: JSONArray()
+    ExtendedDetails(
+        title = obj.optString("title"),
+        year = obj.optString("year"),
+        type = obj.optString("type", "movie"),
+        overview = obj.optString("overview"),
+        director = obj.optString("director"),
+        writers = obj.optString("writers"),
+        producers = obj.optString("producers"),
+        studio = obj.optString("studio"),
+        network = obj.optString("network"),
+        certification = obj.optString("certification"),
+        runtime = obj.optString("runtime"),
+        budget = obj.optString("budget"),
+        revenue = obj.optString("revenue"),
+        country = obj.optString("country"),
+        language = obj.optString("language"),
+        imdbRating = obj.optString("imdbRating"),
+        tomatoRating = obj.optString("tomatoRating"),
+        simklRating = obj.optString("simklRating"),
+        streamingProviders = (0 until providersArr.length()).mapNotNull { providersArr.optString(it).takeIf(String::isNotBlank) },
+        genres = (0 until genresArr.length()).mapNotNull { genresArr.optString(it).takeIf(String::isNotBlank) },
+        cast = (0 until castArr.length()).mapNotNull { idx ->
+            castArr.optJSONObject(idx)?.let { c ->
+                CastMember(
+                    name = c.optString("name"),
+                    portrait = c.optString("portrait").takeIf(String::isNotBlank),
+                    role = c.optString("role").takeIf(String::isNotBlank),
+                )
+            }?.takeIf { it.name.isNotBlank() }
+        },
+        wikipediaExtract = obj.optString("wikipediaExtract"),
+        wikipediaTitle = obj.optString("wikipediaTitle"),
+        wikidataId = obj.optString("wikidataId"),
+        imdbId = obj.optString("imdbId"),
+        tmdbId = obj.optString("tmdbId"),
+        simklSlug = obj.optString("simklSlug"),
+        logoUrl = obj.optString("logoUrl"),
+        trailerUrl = obj.optString("trailerUrl"),
+        status = obj.optString("status"),
+    )
 }.getOrNull()
 
 private fun formatCurrency(amount: Long): String {
@@ -123,6 +207,10 @@ internal suspend fun fetchExtendedMovieDetails(
     val cleanTitle = title.trim()
     val cacheKey = "$cleanTitle:${imdbId.orEmpty()}:${type.orEmpty()}"
     ExtendedDetailsCache.cache.get(cacheKey)?.let { return@withContext it }
+    MomeFastCache.getExtendedJson(cacheKey)?.let(::parseExtendedCacheJson)?.let { cached ->
+        ExtendedDetailsCache.cache.put(cacheKey, cached)
+        return@withContext cached
+    }
 
     var resolvedImdbId = imdbId?.takeIf { it.startsWith("tt") }
     var resolvedTitle = cleanTitle
@@ -160,43 +248,53 @@ internal suspend fun fetchExtendedMovieDetails(
     // 2. Fetch all other APIs in parallel
     coroutineScope {
         val simklDeferred = async {
-            val tt = resolvedImdbId
-            if (tt != null) {
-                val endpoint = if (isSeries) "https://api.simkl.com/tv/$tt" else "https://api.simkl.com/movies/$tt"
-                httpGet(endpoint)?.let { runCatching { JSONObject(it) }.getOrNull() }
-            } else null
+            withTimeoutOrNull(4_000L) {
+                val tt = resolvedImdbId
+                if (tt != null) {
+                    val endpoint = if (isSeries) "https://api.simkl.com/tv/$tt" else "https://api.simkl.com/movies/$tt"
+                    httpGet(endpoint)?.let { runCatching { JSONObject(it) }.getOrNull() }
+                } else null
+            }
         }
 
         val wikiDeferred = async {
-            val summaryUrl = "https://en.wikipedia.org/api/rest_v1/page/summary/${Uri.encode(cleanTitle)}"
-            var wikiJson = httpGet(summaryUrl)?.let { runCatching { JSONObject(it) }.getOrNull() }
-            if (wikiJson == null || wikiJson.optString("type") == "disambiguation") {
-                val fallbackSuffix = if (isSeries) "_(TV_series)" else "_(film)"
-                val retryUrl = "https://en.wikipedia.org/api/rest_v1/page/summary/${Uri.encode(cleanTitle)}$fallbackSuffix"
-                wikiJson = httpGet(retryUrl)?.let { runCatching { JSONObject(it) }.getOrNull() }
+            withTimeoutOrNull(3_200L) {
+                val summaryUrl = "https://en.wikipedia.org/api/rest_v1/page/summary/${Uri.encode(cleanTitle)}"
+                var wikiJson = httpGet(summaryUrl)?.let { runCatching { JSONObject(it) }.getOrNull() }
+                if (wikiJson == null || wikiJson.optString("type") == "disambiguation") {
+                    val fallbackSuffix = if (isSeries) "_(TV_series)" else "_(film)"
+                    val retryUrl = "https://en.wikipedia.org/api/rest_v1/page/summary/${Uri.encode(cleanTitle)}$fallbackSuffix"
+                    wikiJson = httpGet(retryUrl)?.let { runCatching { JSONObject(it) }.getOrNull() }
+                }
+                wikiJson
             }
-            wikiJson
         }
 
         val justWatchDeferred = async {
-            val jwUrl = "https://imdb.iamidiotareyoutoo.com/justwatch?q=${Uri.encode(cleanTitle)}"
-            httpGet(jwUrl)?.let { runCatching { JSONObject(it) }.getOrNull() }
+            withTimeoutOrNull(3_000L) {
+                val jwUrl = "https://imdb.iamidiotareyoutoo.com/justwatch?q=${Uri.encode(cleanTitle)}"
+                httpGet(jwUrl)?.let { runCatching { JSONObject(it) }.getOrNull() }
+            }
         }
 
         val cinemetaDeferred = async {
-            val tt = resolvedImdbId
-            if (tt != null) {
-                val cmType = if (isSeries) "series" else "movie"
-                val cmUrl = "https://v3-cinemeta.strem.io/meta/$cmType/${Uri.encode(tt)}.json"
-                httpGet(cmUrl)?.let { runCatching { JSONObject(it).optJSONObject("meta") }.getOrNull() }
-            } else null
+            withTimeoutOrNull(4_500L) {
+                val tt = resolvedImdbId
+                if (tt != null) {
+                    val cmType = if (isSeries) "series" else "movie"
+                    val cmUrl = "https://v3-cinemeta.strem.io/meta/$cmType/${Uri.encode(tt)}.json"
+                    httpGet(cmUrl)?.let { runCatching { JSONObject(it).optJSONObject("meta") }.getOrNull() }
+                } else null
+            }
         }
 
         val tvmazeDeferred = async {
-            if (isSeries && resolvedImdbId != null) {
-                val tvUrl = "https://api.tvmaze.com/lookup/shows?imdb=$resolvedImdbId"
-                httpGet(tvUrl)?.let { runCatching { JSONObject(it) }.getOrNull() }
-            } else null
+            withTimeoutOrNull(3_500L) {
+                if (isSeries && resolvedImdbId != null) {
+                    val tvUrl = "https://api.tvmaze.com/lookup/shows?imdb=$resolvedImdbId"
+                    httpGet(tvUrl)?.let { runCatching { JSONObject(it) }.getOrNull() }
+                } else null
+            }
         }
 
         val simkl = simklDeferred.await()
@@ -349,6 +447,7 @@ internal suspend fun fetchExtendedMovieDetails(
         )
 
         ExtendedDetailsCache.cache.put(cacheKey, result)
+        MomeFastCache.putExtendedJson(cacheKey, result.toCacheJson().toString())
         result
     }
 }
@@ -364,6 +463,8 @@ internal fun SynopsisExtendedDetails(
     trailerUrl: String? = null,
     onTrailerPlay: ((String) -> Unit)? = null,
     onLogo: ((String?) -> Unit)? = null,
+    showExtendedSections: Boolean = true,
+    onDetailsReady: ((ExtendedDetails) -> Unit)? = null,
 ) {
     var details by remember(title, imdbId, type) {
         mutableStateOf<ExtendedDetails?>(ExtendedDetailsCache.cache.get("$title:${imdbId.orEmpty()}:${type.orEmpty()}"))
@@ -376,6 +477,7 @@ internal fun SynopsisExtendedDetails(
             try {
                 val fetched = fetchExtendedMovieDetails(title, imdbId, type, year, overview)
                 details = fetched
+                onDetailsReady?.invoke(fetched)
                 if (onLogo != null && fetched.logoUrl.isNotBlank()) {
                     onLogo(fetched.logoUrl)
                 }
@@ -386,8 +488,11 @@ internal fun SynopsisExtendedDetails(
             } finally {
                 loading = false
             }
-        } else if (onLogo != null && details?.logoUrl?.isNotBlank() == true) {
-            onLogo(details?.logoUrl)
+        } else {
+            details?.let { onDetailsReady?.invoke(it) }
+            if (onLogo != null && details?.logoUrl?.isNotBlank() == true) {
+                onLogo(details?.logoUrl)
+            }
         }
     }
 
@@ -414,22 +519,21 @@ internal fun SynopsisExtendedDetails(
             TrailerPillButton(effectiveTrailer, palette, onTrailerPlay)
         }
 
-        // 3. Cast & Crew carousel
-        val castMembers = current?.cast.orEmpty()
-        if (castMembers.isNotEmpty()) {
-            CastCards(castMembers)
-        } else if (loading) {
-            ShimmerCastRow()
-        }
+        if (showExtendedSections) {
+            val castMembers = current?.cast.orEmpty()
+            if (castMembers.isNotEmpty()) {
+                CastCards(castMembers)
+            } else if (loading) {
+                ShimmerCastRow()
+            }
 
-        // 4. Structured Facts / Information Section (Signature iTune Artist style)
-        if (current != null) {
-            StructuredInformationCard(current, palette)
-        }
+            if (current != null) {
+                StructuredInformationCard(current, palette)
+            }
 
-        // 5. Wikipedia Detailed Extract (if available and informative)
-        if (current?.wikipediaExtract?.isNotBlank() == true && current.wikipediaExtract != activeOverview) {
-            WikipediaArticleCard(current.wikipediaExtract, current.wikipediaTitle, palette)
+            if (current?.wikipediaExtract?.isNotBlank() == true && current.wikipediaExtract != activeOverview) {
+                WikipediaArticleCard(current.wikipediaExtract, current.wikipediaTitle, palette)
+            }
         }
     }
 }
@@ -538,7 +642,7 @@ private fun TrailerPillButton(
 }
 
 @Composable
-private fun StructuredInformationCard(
+internal fun StructuredInformationCard(
     details: ExtendedDetails,
     palette: SynopsisPalette,
 ) {
@@ -679,7 +783,7 @@ private fun ExternalBadgesRow(
 }
 
 @Composable
-private fun WikipediaArticleCard(
+internal fun WikipediaArticleCard(
     extract: String,
     wikiTitle: String,
     palette: SynopsisPalette,

@@ -6,6 +6,7 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.TransformOrigin
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.nestedscroll.*
 import androidx.compose.ui.platform.LocalDensity
@@ -16,7 +17,10 @@ import kotlinx.coroutines.launch
 import kotlin.math.abs
 
 @Composable
-internal fun Modifier.springEdge(horizontal: Boolean = false): Modifier {
+internal fun Modifier.springEdge(
+    horizontal: Boolean = false,
+    anchorTop: Boolean = false,
+): Modifier {
     val scope = rememberCoroutineScope()
     val limit = with(LocalDensity.current) { 112.dp.toPx() }
     var offset by remember { mutableFloatStateOf(0f) }
@@ -62,6 +66,15 @@ internal fun Modifier.springEdge(horizontal: Boolean = false): Modifier {
         }
     }
     return clipToBounds().nestedScroll(connection).graphicsLayer {
-        if (horizontal) translationX = offset else translationY = offset
+        when {
+            horizontal -> translationX = offset
+            anchorTop && offset > 0f -> {
+                val stretch = (offset / limit).coerceIn(0f, 1f)
+                transformOrigin = TransformOrigin(0.5f, 0f)
+                scaleX = 1f + stretch * 0.025f
+                scaleY = 1f + stretch * 0.075f
+            }
+            else -> translationY = offset
+        }
     }
 }

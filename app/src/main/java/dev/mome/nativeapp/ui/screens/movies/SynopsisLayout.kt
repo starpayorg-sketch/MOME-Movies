@@ -5,6 +5,7 @@ package dev.mome.nativeapp.ui.screens
 import android.os.Build
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateContentSize
+import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
@@ -37,6 +38,7 @@ import androidx.compose.ui.graphics.CompositingStrategy
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.StrokeJoin
+import androidx.compose.ui.graphics.TransformOrigin
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.layer.GraphicsLayer
@@ -57,6 +59,7 @@ import androidx.compose.ui.unit.dp
 import coil.compose.AsyncImage
 import coil.compose.SubcomposeAsyncImage
 import coil.compose.SubcomposeAsyncImageContent
+import coil.request.ImageRequest
 import dev.mome.nativeapp.R
 
 internal data class SynopsisAction(val icon: Int, val label: String, val onClick: () -> Unit)
@@ -72,6 +75,7 @@ internal fun SynopsisPage(
     details: List<String> = emptyList(),
     onPlay: (() -> Unit)? = null,
     playLabel: String = "Play",
+    onDownload: (() -> Unit)? = null,
     secondaryAction: SynopsisAction? = null,
     saved: Boolean = false,
     onSave: (() -> Unit)? = null,
@@ -91,6 +95,7 @@ internal fun SynopsisPage(
     var origin by remember { mutableStateOf(Offset.Zero) }
     val showShare = !loading && title.isNotBlank()
 
+    MochySwipeDismissContainer(onDismiss = onBack) {
     BoxWithConstraints(Modifier.fillMaxSize().background(palette.wash).clipToBounds()) {
         val density = androidx.compose.ui.platform.LocalDensity.current
         val artHeight = (maxWidth / .95f).coerceAtMost(maxHeight * .60f)
@@ -99,6 +104,10 @@ internal fun SynopsisPage(
         val titleHeightPx = with(density) { titleHeight.toPx() }
         val showCollapsedTitle = listState.firstVisibleItemIndex > 0 ||
             listState.firstVisibleItemScrollOffset > (titleHeightPx * 0.65f)
+        val scrollProgress: () -> Float = {
+            if (listState.firstVisibleItemIndex > 0) 1f
+            else (listState.firstVisibleItemScrollOffset / titleHeightPx.coerceAtLeast(1f)).coerceIn(0f, 1f)
+        }
 
         val record = if (supportsBlur) Modifier.onGloballyPositioned { origin = it.positionInRoot() }
             .drawWithContent {
@@ -107,8 +116,14 @@ internal fun SynopsisPage(
             } else Modifier
 
         Box(Modifier.matchParentSize().then(record)) {
+            MomeHomeTopGlow(
+                leftColor = palette.cornerLeft,
+                rightColor = palette.cornerRight,
+                visibility = { (1f - scrollProgress() * 1.4f).coerceIn(0f, 1f) },
+                modifier = Modifier.fillMaxWidth().height(260.dp),
+            )
             SynopsisArtwork(
-                image, artHeight, palette, listState, loading,
+                image, artHeight, palette, listState, scrollProgress, loading,
                 onError = { if (image == artwork && fallbackArtwork.isNotBlank() && fallbackArtwork != artwork) artworkFailed = true },
             )
             Box(
@@ -119,7 +134,7 @@ internal fun SynopsisPage(
             LazyColumn(
                 state = listState,
                 modifier = Modifier.fillMaxSize().springEdge(),
-                contentPadding = PaddingValues(bottom = 24.dp),
+                contentPadding = PaddingValues(bottom = 28.dp),
             ) {
                 item(key = "synopsis-hero") {
                     Box(Modifier.fillMaxWidth().heightIn(min = titleHeight), contentAlignment = Alignment.BottomCenter) {
@@ -141,8 +156,10 @@ internal fun SynopsisPage(
                         }
                     }
                 }
-                if (onPlay != null || loading || secondaryAction != null || onSave != null) item(key = "synopsis-actions") {
-                    SynopsisActions(secondaryAction, onPlay, playLabel, onSave, saved, loading)
+                if (onPlay != null || onDownload != null || loading || secondaryAction != null || onSave != null) {
+                    item(key = "synopsis-actions") {
+                        SynopsisActions(secondaryAction, onPlay, playLabel, onDownload, onSave, saved, loading)
+                    }
                 }
                 content(palette)
             }
@@ -163,6 +180,7 @@ internal fun SynopsisPage(
             Modifier.fillMaxWidth().windowInsetsPadding(WindowInsets.statusBarsIgnoringVisibility).height(52.dp),
         )
     }
+    }
 }
 
 @Composable
@@ -171,23 +189,37 @@ private fun SynopsisArtwork(
     height: Dp,
     palette: SynopsisPalette,
     listState: LazyListState,
+    scrollProgress: () -> Float,
     loading: Boolean,
     onError: () -> Unit,
 ) {
+    val context = LocalContext.current
     Box(
         Modifier.fillMaxWidth().height(height).graphicsLayer {
-            translationY = if (listState.firstVisibleItemIndex == 0) -listState.firstVisibleItemScrollOffset.toFloat()
+            val p = scrollProgress()
+            translationY = if (listState.firstVisibleItemIndex == 0) -listState.firstVisibleItemScrollOffset.toFloat() * 0.85f
             else -size.height
+            val zoom = 1f + p * 0.16f
+            scaleX = zoom
+            scaleY = zoom
+            transformOrigin = TransformOrigin(0.5f, 0.35f)
+            renderEffect = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) momeCachedBlurEffect(p * 18f) else null
         }.clipToBounds(),
     ) {
         if (image.isNotBlank()) {
+            val request = remember(image, context) {
+                ImageRequest.Builder(context)
+                    .data(image)
+                    .crossfade(280)
+                    .build()
+            }
             val heroModifier = if (Build.VERSION.SDK_INT >= 33) {
                 Modifier.matchParentSize().progressiveVerticalBlur(maxRadiusDp = 36f, growDown = true, ramp = 0.50f)
             } else {
                 Modifier.matchParentSize()
             }
             AsyncImage(
-                image,
+                request,
                 null,
                 heroModifier,
                 contentScale = ContentScale.Crop,
@@ -204,7 +236,7 @@ private fun SynopsisArtwork(
                     },
                 ) {
                     AsyncImage(
-                        image,
+                        request,
                         null,
                         Modifier.matchParentSize().blur(42.dp, BlurredEdgeTreatment.Rectangle),
                         contentScale = ContentScale.Crop,
@@ -217,7 +249,7 @@ private fun SynopsisArtwork(
         Box(
             Modifier.matchParentSize().background(
                 Brush.verticalGradient(
-                    *smoothstepColorStops(palette.wash, startFrac = 0.42f, fullFrac = 0.98f, peakAlpha = 1f, steps = 12),
+                    *smoothstepColorStops(palette.wash, startFrac = 0.40f, fullFrac = 0.98f, peakAlpha = 1f, steps = 12),
                 ),
             ),
         )
@@ -260,9 +292,26 @@ private fun SynopsisToolbar(
                 Icon(painterResource(R.drawable.provider_back), "Back", Modifier.size(22.dp), tint = Color.White)
             }
         }
-        if (showCollapsedTitle) {
-            Box(Modifier.weight(1f).padding(horizontal = 8.dp), contentAlignment = Alignment.Center) {
-                SynopsisGlassSurface(backdrop, origin, Modifier.height(44.dp).padding(horizontal = 16.dp)) {
+        val collapsedAlpha by animateFloatAsState(
+            targetValue = if (showCollapsedTitle) 1f else 0f,
+            animationSpec = MomeMotion.Header,
+            label = "synopsisCollapsedTitle",
+        )
+        Box(Modifier.weight(1f).padding(horizontal = 8.dp), contentAlignment = Alignment.Center) {
+            if (collapsedAlpha > 0.01f) {
+                SynopsisGlassSurface(
+                    backdrop,
+                    origin,
+                    Modifier
+                        .height(44.dp)
+                        .graphicsLayer {
+                            alpha = collapsedAlpha
+                            val s = 0.92f + 0.08f * collapsedAlpha
+                            scaleX = s
+                            scaleY = s
+                        }
+                        .padding(horizontal = 16.dp),
+                ) {
                     Text(
                         title,
                         style = MaterialTheme.typography.titleMedium,
@@ -273,8 +322,6 @@ private fun SynopsisToolbar(
                     )
                 }
             }
-        } else {
-            Spacer(Modifier.weight(1f))
         }
         if (share) {
             Box {
@@ -318,6 +365,7 @@ private fun SynopsisActions(
     secondary: SynopsisAction?,
     play: (() -> Unit)?,
     playLabel: String,
+    download: (() -> Unit)?,
     save: (() -> Unit)?,
     saved: Boolean,
     loading: Boolean,
@@ -326,18 +374,18 @@ private fun SynopsisActions(
     var saveBurstCount by remember { mutableIntStateOf(0) }
     Row(
         Modifier.fillMaxWidth().padding(top = 6.dp, bottom = 22.dp),
-        horizontalArrangement = Arrangement.spacedBy(24.dp, Alignment.CenterHorizontally),
+        horizontalArrangement = Arrangement.spacedBy(18.dp, Alignment.CenterHorizontally),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         if (loading) {
-            for ((index, size) in listOf(52.dp, 72.dp, 52.dp).withIndex()) {
+            for ((index, size) in listOf(50.dp, 72.dp, 50.dp, 50.dp).withIndex()) {
                 key(index) { MomeShimmer(Modifier.size(size), radius = size / 2) }
             }
         } else {
             SynopsisCircleButton(
                 icon = secondary?.icon ?: R.drawable.ic_explore,
                 label = secondary?.label ?: "Explore",
-                size = 52.dp,
+                size = 50.dp,
                 tint = Color.White,
                 action = secondary?.onClick?.let { fn ->
                     {
@@ -356,11 +404,23 @@ private fun SynopsisActions(
                 playLabel = playLabel,
                 size = 72.dp,
             )
+            if (download != null) {
+                SynopsisCircleButton(
+                    icon = R.drawable.ic_download,
+                    label = "Download",
+                    size = 50.dp,
+                    tint = Color.White,
+                    action = {
+                        haptics.play(MomeHapticCue.TAP)
+                        download()
+                    },
+                )
+            }
             Box(contentAlignment = Alignment.Center) {
                 SynopsisCircleButton(
                     icon = if (saved) R.drawable.watch_bookmark_filled else R.drawable.watch_bookmark,
                     label = if (saved) "Remove from watchlist" else "Add to watchlist",
-                    size = 52.dp,
+                    size = 50.dp,
                     tint = Color.White,
                     action = save?.let { fn ->
                         {

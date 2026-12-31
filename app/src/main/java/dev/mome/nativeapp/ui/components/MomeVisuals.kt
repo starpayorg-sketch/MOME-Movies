@@ -112,17 +112,17 @@ internal fun ProviderHomeLoadingSkeleton() {
 
 @Composable
 internal fun HomeCoverSkeleton() {
-    Box(Modifier.fillMaxWidth().height(HomeHeroHeight).clip(HomeHeroShape)) {
+    Box(Modifier.fillMaxWidth().height(mochyHeroHeight())) {
         HomeArtworkSkeleton(Modifier.matchParentSize())
         Box(Modifier.matchParentSize().background(HomeHeroScrim))
         Column(
-            Modifier.align(Alignment.BottomCenter).padding(bottom = 22.dp),
-            horizontalAlignment = Alignment.CenterHorizontally,
-            verticalArrangement = Arrangement.spacedBy(12.dp),
+            Modifier.align(Alignment.BottomStart).padding(start = 24.dp, bottom = 46.dp),
+            horizontalAlignment = Alignment.Start,
+            verticalArrangement = Arrangement.spacedBy(10.dp),
         ) {
-            MomeShimmer(Modifier.size(208.dp, 44.dp))
-            MomeShimmer(Modifier.size(148.dp, 24.dp))
-            MomeShimmer(Modifier.size(114.dp, 42.dp), radius = 24.dp)
+            MomeShimmer(Modifier.size(96.dp, 16.dp), radius = 6.dp)
+            MomeShimmer(Modifier.size(228.dp, 32.dp), radius = 8.dp)
+            MomeShimmer(Modifier.size(132.dp, 38.dp), radius = 24.dp)
         }
     }
 }

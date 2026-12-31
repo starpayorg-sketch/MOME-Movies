@@ -7,6 +7,7 @@ import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
@@ -17,13 +18,17 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import coil.compose.AsyncImage
+import coil.request.ImageRequest
+import dev.mome.nativeapp.MomeFastCache
 import dev.mome.nativeapp.fetchJsonArray
 import java.text.Normalizer
 import java.util.Locale
@@ -78,11 +83,28 @@ internal fun providerCast(raw: Any?): List<CastMember> =
 
 private object CastPortraits {
     // Empty entries are confirmed misses. Network failures can be retried on the next visit.
-    private val cache = LruCache<String, String>(256)
-    private val requests = Semaphore(2)
+    private val cache = LruCache<String, String>(512)
+    private val requests = Semaphore(6)
+
+    fun cachedImmediate(name: String): String? {
+        val key = name.nameKey()
+        cache.get(key)?.let { return it.ifEmpty { null } }
+        if (MomeFastCache.hasPortraitEntry(key)) {
+            val disk = MomeFastCache.getPortrait(key)
+            cache.put(key, disk.orEmpty())
+            return disk
+        }
+        return null
+    }
 
     suspend fun find(name: String): String? {
         val key = name.nameKey()
+        cache.get(key)?.let { return it.ifEmpty { null } }
+        if (MomeFastCache.hasPortraitEntry(key)) {
+            val disk = MomeFastCache.getPortrait(key)
+            cache.put(key, disk.orEmpty())
+            return disk
+        }
         return requests.withPermit {
             cache.get(key)?.let {
                 return@withPermit it.ifEmpty { null }
@@ -99,6 +121,7 @@ private object CastPortraits {
             val portrait =
                 images?.optString("medium").photoUrl() ?: images?.optString("original").photoUrl()
             cache.put(key, portrait.orEmpty())
+            MomeFastCache.putPortrait(key, portrait.orEmpty())
             portrait
         }
     }
@@ -134,9 +157,10 @@ internal fun CastCards(cast: List<CastMember>) {
 
 @Composable
 private fun CastCard(member: CastMember) {
-    var portrait by remember(member) { mutableStateOf(member.portrait) }
+    val context = LocalContext.current
+    var portrait by remember(member) { mutableStateOf(member.portrait ?: CastPortraits.cachedImmediate(member.name)) }
     LaunchedEffect(member) {
-        if (member.portrait == null) {
+        if (portrait == null) {
             try {
                 portrait = CastPortraits.find(member.name)
             } catch (cancel: CancellationException) {
@@ -146,9 +170,20 @@ private fun CastCard(member: CastMember) {
             }
         }
     }
-    Column(Modifier.width(104.dp).clip(MomeCardShape).background(MomeSurface).border(.5.dp, MomeEdge, MomeCardShape)) {
+    Column(
+        modifier = Modifier
+            .width(96.dp)
+            .press3DTouchLamp(maxTilt = 5.5f, pressedScale = 0.96f, lampStrength = 0.14f)
+            .clip(RoundedCornerShape(16.dp))
+            .padding(vertical = 4.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+    ) {
         Box(
-            Modifier.fillMaxWidth().aspectRatio(.8f).background(MomeRaised),
+            Modifier
+                .size(84.dp)
+                .clip(CircleShape)
+                .background(MomeRaised)
+                .chromeHairline(-1f, color = Color.White.copy(alpha = 0.12f)),
             contentAlignment = Alignment.Center,
         ) {
             val initials =
@@ -163,8 +198,14 @@ private fun CastCard(member: CastMember) {
                 style = MaterialTheme.typography.titleLarge,
             )
             portrait?.let { url ->
+                val request = remember(url, context) {
+                    ImageRequest.Builder(context)
+                        .data(url)
+                        .crossfade(220)
+                        .build()
+                }
                 AsyncImage(
-                    url,
+                    request,
                     null,
                     Modifier.fillMaxSize(),
                     contentScale = ContentScale.Crop,
@@ -172,27 +213,28 @@ private fun CastCard(member: CastMember) {
                 )
             }
         }
-        Column(Modifier.padding(horizontal = 9.dp, vertical = 8.dp)) {
+        Spacer(Modifier.height(8.dp))
+        Text(
+            member.name,
+            fontSize = 13.5.sp,
+            lineHeight = 16.sp,
+            fontWeight = FontWeight.SemiBold,
+            color = Color.White.copy(alpha = 0.94f),
+            textAlign = TextAlign.Center,
+            maxLines = 2,
+            overflow = TextOverflow.Ellipsis,
+        )
+        member.role?.takeIf(String::isNotBlank)?.let {
+            Spacer(Modifier.height(2.dp))
             Text(
-                member.name,
-                fontSize = 14.sp,
-                lineHeight = 17.sp,
-                fontWeight = FontWeight.SemiBold,
-                color = Color.White,
-                minLines = 2,
+                it,
+                color = MomeMuted,
+                fontSize = 11.5.sp,
+                lineHeight = 14.sp,
+                textAlign = TextAlign.Center,
                 maxLines = 2,
                 overflow = TextOverflow.Ellipsis,
             )
-            member.role?.takeIf(String::isNotBlank)?.let {
-                Text(
-                    it,
-                    color = MomeMuted,
-                    fontSize = 12.sp,
-                    lineHeight = 15.sp,
-                    maxLines = 2,
-                    overflow = TextOverflow.Ellipsis,
-                )
-            }
         }
     }
 }

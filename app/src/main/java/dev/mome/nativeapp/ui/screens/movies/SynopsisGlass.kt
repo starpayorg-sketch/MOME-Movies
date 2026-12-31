@@ -3,6 +3,7 @@ package dev.mome.nativeapp.ui.screens
 import android.graphics.Bitmap
 import android.graphics.drawable.BitmapDrawable
 import android.os.Build
+import android.util.LruCache
 import androidx.annotation.RequiresApi
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.foundation.Canvas
@@ -55,26 +56,38 @@ internal data class SynopsisPalette(
     val cornerRight: Color = accent,
 )
 
+private object SynopsisPaletteCache {
+    val lru = LruCache<String, SynopsisPalette>(96)
+}
+
 @Composable
 internal fun rememberSynopsisPalette(artwork: String, background: Color): SynopsisPalette {
     val context = LocalContext.current
     val lightMode = isMomeLightMode
     val defaultAccent = if (lightMode) Color(0xFF111216) else Color.White
-    val fallback = remember(background, lightMode) {
-        SynopsisPalette(background, defaultAccent, 0.28f, 0f, background, defaultAccent.copy(alpha = 0.24f))
+    val cacheKey = "$artwork:$lightMode:${background.value}"
+    val cachedInitial = remember(cacheKey) { SynopsisPaletteCache.lru.get(cacheKey) }
+    val fallback = remember(background, lightMode, cachedInitial) {
+        cachedInitial ?: SynopsisPalette(background, defaultAccent, 0.28f, 0f, background, defaultAccent.copy(alpha = 0.24f))
     }
     val sampled by produceState(fallback, artwork, background, lightMode) {
+        SynopsisPaletteCache.lru.get(cacheKey)?.let {
+            value = it
+            return@produceState
+        }
         value = fallback
         if (artwork.isBlank()) return@produceState
-        val request = ImageRequest.Builder(context).data(artwork).size(96).allowHardware(false).build()
+        val request = ImageRequest.Builder(context).data(artwork).size(64).allowHardware(false).build()
         val result = context.imageLoader.execute(request) as? SuccessResult ?: return@produceState
         val bitmap = (result.drawable as? BitmapDrawable)?.bitmap ?: return@produceState
-        value = withContext(Dispatchers.Default) { synopsisColors(bitmap, lightMode) }
+        val computed = withContext(Dispatchers.Default) { synopsisColors(bitmap, lightMode) }
+        SynopsisPaletteCache.lru.put(cacheKey, computed)
+        value = computed
     }
-    val wash by animateColorAsState(sampled.wash, MomeMotion.quickTween(420), label = "Synopsis background")
-    val accent by animateColorAsState(sampled.accent, MomeMotion.quickTween(420), label = "Synopsis accent")
-    val left by animateColorAsState(sampled.cornerLeft, MomeMotion.quickTween(550), label = "Corner left")
-    val right by animateColorAsState(sampled.cornerRight, MomeMotion.quickTween(550), label = "Corner right")
+    val wash by animateColorAsState(sampled.wash, MomeMotion.quickTween(280), label = "Synopsis background")
+    val accent by animateColorAsState(sampled.accent, MomeMotion.quickTween(280), label = "Synopsis accent")
+    val left by animateColorAsState(sampled.cornerLeft, MomeMotion.quickTween(360), label = "Corner left")
+    val right by animateColorAsState(sampled.cornerRight, MomeMotion.quickTween(360), label = "Corner right")
     return SynopsisPalette(wash, accent, sampled.topShade, sampled.glare, left, right)
 }
 

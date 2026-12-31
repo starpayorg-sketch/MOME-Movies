@@ -43,17 +43,49 @@ import dev.mome.nativeapp.ProviderContentRef
     onHeroArtwork: ((String) -> Unit)? = null,
     onScrollFraction: ((Float) -> Unit)? = null,
 ) {
-    val hero = movies.firstOrNull()
-    val heroImage = hero?.let { it.backdrop.ifBlank { it.poster } }.orEmpty()
+    val heroSlides = remember(movies) {
+        movies.take(8).map { movie ->
+            MochyHeroSlide(
+                id = movie.id,
+                title = movie.title,
+                subtitle = movie.year,
+                imageUrl = movie.backdrop.ifBlank { movie.poster },
+                badgeLabel = "Popular right now",
+                thumbUrl = movie.poster.takeIf { it.isNotBlank() },
+                imdbId = movie.id.takeIf { it.matches(Regex("tt[0-9]+")) },
+                genres = movie.genres,
+                onOpen = { onSelect(movie) },
+            )
+        }
+    }
+    val gachaSlides = remember(movies) {
+        movies.map { movie ->
+            MochyHeroSlide(
+                id = movie.id,
+                title = movie.title,
+                subtitle = movie.year,
+                imageUrl = movie.backdrop.ifBlank { movie.poster },
+                badgeLabel = "Random pick",
+                thumbUrl = movie.poster.takeIf { it.isNotBlank() },
+                imdbId = movie.id.takeIf { it.matches(Regex("tt[0-9]+")) },
+                genres = movie.genres,
+                onOpen = { onSelect(movie) },
+            )
+        }
+    }
+    var activeHeroArt by remember { mutableStateOf("") }
+    val heroImage = activeHeroArt.ifBlank { heroSlides.firstOrNull()?.imageUrl.orEmpty() }
     LaunchedEffect(heroImage) {
         if (heroImage.isNotBlank()) onHeroArtwork?.invoke(heroImage)
     }
     val listState = androidx.compose.foundation.lazy.rememberLazyListState()
-    LaunchedEffect(listState) {
-        snapshotFlow {
-            if (listState.firstVisibleItemIndex > 0) 1f
-            else (listState.firstVisibleItemScrollOffset / 520f).coerceIn(0f, 1f)
-        }.collect { onScrollFraction?.invoke(it) }
+    val collapsePx = with(androidx.compose.ui.platform.LocalDensity.current) { mochyHeroHeight().toPx().coerceAtLeast(1f) * 0.88f }
+    val heroScrollProgress = {
+        if (listState.firstVisibleItemIndex > 0) 1f
+        else (listState.firstVisibleItemScrollOffset / collapsePx).coerceIn(0f, 1f)
+    }
+    LaunchedEffect(listState, collapsePx) {
+        snapshotFlow(heroScrollProgress).collect { onScrollFraction?.invoke(it) }
     }
     val defaultBg = MaterialTheme.colorScheme.background
     val palette = if (dynamicHomeScreen) {
@@ -62,38 +94,64 @@ import dev.mome.nativeapp.ProviderContentRef
         val defaultAccent = MomeOnSurface
         remember(defaultBg, defaultAccent) { SynopsisPalette(defaultBg, defaultAccent, 0.26f) }
     }
+    val screenBackdropMod = if (dynamicHomeScreen) {
+        Modifier.background(
+            Brush.verticalGradient(
+                0f to palette.wash,
+                0.55f to palette.wash,
+                1f to defaultBg,
+            ),
+        )
+    } else {
+        Modifier.background(defaultBg)
+    }
 
-    Box(Modifier.fillMaxSize().background(if (dynamicHomeScreen) palette.wash else defaultBg)) {
+    Box(Modifier.fillMaxSize().then(screenBackdropMod)) {
         if (dynamicHomeScreen) {
             MomeHomeTopGlow(
                 leftColor = palette.cornerLeft,
                 rightColor = palette.cornerRight,
                 visibility = {
                     if (listState.firstVisibleItemIndex > 0) 0f
-                    else (1f - listState.firstVisibleItemScrollOffset / 600f).coerceIn(0f, 1f)
+                    else (1f - (listState.firstVisibleItemScrollOffset / collapsePx) * 1.15f).coerceIn(0f, 1f)
                 },
                 modifier = Modifier.fillMaxWidth().height(260.dp),
             )
         }
         LazyColumn(
             state = listState,
-            modifier = Modifier.springEdge().fillMaxSize(),
-            contentPadding = PaddingValues(bottom = if (dynamicHomeScreen) 104.dp else 24.dp),
+            modifier = Modifier.springEdge(anchorTop = true).fillMaxSize(),
+            contentPadding = PaddingValues(bottom = if (dynamicHomeScreen) 128.dp else 32.dp),
         ) {
-            if (movies.isNotEmpty() && hero != null) item(key = "home-cover") {
-                ProviderHero(
-                    image = heroImage,
-                    title = hero.title,
-                    genres = hero.genres,
-                    logo = null,
-                    imdbId = hero.id,
+            if (heroSlides.isNotEmpty()) item(key = "home-cover") {
+                MochyHeroCarousel(
+                    slides = heroSlides,
+                    gachaPool = gachaSlides,
+                    scrollProgress = heroScrollProgress,
                     palette = palette,
                     dynamicBg = dynamicHomeScreen,
-                ) { onSelect(hero) }
+                    onActiveArtwork = { art ->
+                        if (art.isNotBlank()) activeHeroArt = art
+                    },
+                )
             }
             if (continueWatching != null) item(key = "continue-watching") { continueWatching() }
             item { MovieRow("Popular right now", movies, onSelect, onCollection, palette, dynamicHomeScreen) }
             item { MovieRow("Discover", movies.reversed(), onSelect, onCollection, palette, dynamicHomeScreen) }
+        }
+        if (dynamicHomeScreen) {
+            Box(
+                Modifier
+                    .align(Alignment.BottomCenter)
+                    .fillMaxWidth()
+                    .height(84.dp)
+                    .background(
+                        Brush.verticalGradient(
+                            0f to Color.Transparent,
+                            1f to defaultBg.copy(alpha = 0.92f),
+                        ),
+                    ),
+            )
         }
     }
 }

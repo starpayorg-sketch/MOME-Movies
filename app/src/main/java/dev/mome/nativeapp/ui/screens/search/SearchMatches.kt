@@ -19,9 +19,13 @@ import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.unit.dp
+import android.util.LruCache
 import coil.compose.AsyncImage
+import coil.request.ImageRequest
+import dev.mome.nativeapp.MomeFastCache
 import dev.mome.nativeapp.Movie
 import dev.mome.nativeapp.NativeProviderManager
 import dev.mome.nativeapp.ProviderContentRef
@@ -37,6 +41,10 @@ private sealed interface SearchBatch {
     data class Catalog(val titles: List<Movie>) : SearchBatch
 }
 
+private object SearchQueryCache {
+    val lru = LruCache<String, List<SearchBatch>>(32)
+}
+
 @Composable
 internal fun SearchMatches(
     query: String,
@@ -49,20 +57,43 @@ internal fun SearchMatches(
     showTopResult: Boolean = false,
 ) {
     val term = query.trim()
+    val context = androidx.compose.ui.platform.LocalContext.current
+    val cacheKey = remember(term, providers, includeCatalog) {
+        "$term:${providers.joinToString(",") { it.value }}:$includeCatalog"
+    }
     var attempt by remember(term, providers, includeCatalog) { mutableIntStateOf(0) }
-    val batches = remember(term, providers, includeCatalog, attempt) { mutableStateListOf<SearchBatch>() }
+    val cachedBatches = remember(cacheKey, attempt) {
+        if (attempt == 0 && term.isNotBlank()) SearchQueryCache.lru.get(cacheKey) else null
+    }
+    val batches = remember(term, providers, includeCatalog, attempt) {
+        mutableStateListOf<SearchBatch>().apply {
+            cachedBatches?.let { addAll(it) }
+        }
+    }
     val sourceCount = providers.size + if (includeCatalog) 2 else 0
-    var pending by remember(batches, term, providers, includeCatalog, attempt) { mutableIntStateOf(sourceCount) }
+    var pending by remember(term, providers, includeCatalog, attempt) {
+        mutableIntStateOf(if (cachedBatches != null) 0 else sourceCount)
+    }
     val unsuccessful = remember(term, providers, includeCatalog, attempt) { mutableStateListOf<Pair<String, Boolean>>() }
     val failures = unsuccessful.count { it.second }
 
     LaunchedEffect(term, manager, providers, includeCatalog, attempt) {
-        if (term.isBlank()) return@LaunchedEffect
+        if (term.isBlank() || cachedBatches != null) return@LaunchedEffect
         suspend fun searchSource(label: String, fetch: suspend () -> SearchBatch?) {
             try {
                 val batch = fetch()
                 currentCoroutineContext().ensureActive()
-                if (batch != null) batches.add(batch) else unsuccessful.add(label to false)
+                if (batch != null) {
+                    batches.add(batch)
+                    SearchQueryCache.lru.put(cacheKey, batches.toList())
+                    val urls = when (batch) {
+                        is SearchBatch.Provider -> batch.titles.take(8).map { it.image }
+                        is SearchBatch.Catalog -> batch.titles.take(8).map { it.poster }
+                    }
+                    MomeFastCache.prefetchImages(context, urls, maxCount = 8)
+                } else {
+                    unsuccessful.add(label to false)
+                }
             } catch (failure: Exception) {
                 currentCoroutineContext().ensureActive()
                 unsuccessful.add(label to true)
@@ -219,6 +250,13 @@ private fun TopTitleResult(item: TitleResult) {
 
 @Composable
 internal fun PosterCard(title: String, image: String, modifier: Modifier = Modifier.width(132.dp), open: () -> Unit) {
+    val context = LocalContext.current
+    val request = remember(image, context) {
+        ImageRequest.Builder(context)
+            .data(image)
+            .crossfade(220)
+            .build()
+    }
     Column(modifier.clip(MomeArtShape).pressAction(tiltDeg = 6.5f, lampStrength = 0.15f, onClick = open)) {
         Box(
             Modifier
@@ -229,7 +267,7 @@ internal fun PosterCard(title: String, image: String, modifier: Modifier = Modif
                 .chromeHairline(cornerRadiusDp = 14f),
         ) {
             AsyncImage(
-                image,
+                request,
                 null,
                 Modifier.fillMaxSize(),
                 contentScale = ContentScale.Crop,

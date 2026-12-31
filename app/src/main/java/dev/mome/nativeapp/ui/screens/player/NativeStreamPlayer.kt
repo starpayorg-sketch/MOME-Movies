@@ -46,10 +46,12 @@ import androidx.media3.common.Player
 import androidx.media3.common.PlaybackParameters
 import androidx.media3.datasource.DefaultDataSource
 import androidx.media3.datasource.DefaultHttpDataSource
+import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.DefaultRenderersFactory
 import androidx.media3.ui.AspectRatioFrameLayout
 import androidx.media3.ui.PlayerView
+import java.io.ByteArrayInputStream
 
 /** Native stream playback with provider-supplied request headers. */
 @Composable
@@ -87,16 +89,23 @@ internal fun NativeStreamPlayer(
     val player = remember(context, url, normalizedHeaders, subtitleTracks, streamType, externalPlayer) {
         if (externalPlayer != null) return@remember externalPlayer
         val httpDataSourceFactory = DefaultHttpDataSource.Factory()
+            .setConnectTimeoutMs(6_000)
+            .setReadTimeoutMs(10_000)
             .setAllowCrossProtocolRedirects(true)
             .setDefaultRequestProperties(normalizedHeaders)
         val mediaSourceFactory = androidx.media3.exoplayer.source.DefaultMediaSourceFactory(
             DefaultDataSource.Factory(context, httpDataSourceFactory),
         )
+        val loadControl = DefaultLoadControl.Builder()
+            .setBufferDurationsMs(12_000, 35_000, 600, 1_200)
+            .setPrioritizeTimeOverSizeThresholds(true)
+            .build()
         val renderersFactory = DefaultRenderersFactory(context)
-            .setExtensionRendererMode(DefaultRenderersFactory.EXTENSION_RENDERER_MODE_PREFER)
+            .setExtensionRendererMode(DefaultRenderersFactory.EXTENSION_RENDERER_MODE_ON)
             .setEnableDecoderFallback(true)
         ExoPlayer.Builder(context, renderersFactory)
             .setMediaSourceFactory(mediaSourceFactory)
+            .setLoadControl(loadControl)
             .build()
             .apply {
                 val uri = Uri.parse(url)
@@ -264,6 +273,7 @@ internal fun NativeEmbedPlayer(
                     mediaPlaybackRequiresUserGesture = false
                     useWideViewPort = true
                     loadWithOverviewMode = true
+                    cacheMode = WebSettings.LOAD_DEFAULT
                     mixedContentMode = WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
                     setSupportMultipleWindows(false)
                     javaScriptCanOpenWindowsAutomatically = false
@@ -271,6 +281,10 @@ internal fun NativeEmbedPlayer(
                         "Mozilla/5.0 (Linux; Android 13; Mobile) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36"
                 }
                 webChromeClient = object : WebChromeClient() {
+                    override fun onProgressChanged(view: WebView?, newProgress: Int) {
+                        if (newProgress >= 45) latestLoading.value(false)
+                    }
+
                     override fun getDefaultVideoPoster(): Bitmap =
                         Bitmap.createBitmap(1, 1, Bitmap.Config.ARGB_8888)
 
@@ -304,6 +318,16 @@ internal fun NativeEmbedPlayer(
                     }
                 }
                 webViewClient = object : WebViewClient() {
+                    override fun shouldInterceptRequest(view: WebView?, request: WebResourceRequest?): WebResourceResponse? {
+                        if (request != null && !request.isForMainFrame) {
+                            val host = request.url?.host.orEmpty().lowercase()
+                            if (isEmbedAdOrTrackerHost(host)) {
+                                return WebResourceResponse("text/plain", "utf-8", 200, "OK", emptyMap(), ByteArrayInputStream(ByteArray(0)))
+                            }
+                        }
+                        return super.shouldInterceptRequest(view, request)
+                    }
+
                     override fun shouldOverrideUrlLoading(view: WebView?, request: WebResourceRequest?): Boolean {
                         val target = request?.url ?: return false
                         if (request.isForMainFrame.not()) return false
@@ -322,8 +346,19 @@ internal fun NativeEmbedPlayer(
                         latestLoading.value(true)
                     }
 
+                    override fun onPageCommitVisible(view: WebView?, pageUrl: String?) {
+                        latestLoading.value(false)
+                    }
+
                     override fun onPageFinished(view: WebView?, pageUrl: String?) {
                         latestLoading.value(false)
+                        view?.evaluateJavascript(
+                            "(function(){try{var t=(document.title||'').toLowerCase();var b=(document.body&&document.body.innerText||'').trim();if(b.length<450&&/(404\\s*(?:error|not\\s*found)|file\\s*(?:was|has\\s*been)\\s*deleted|video\\s*(?:not\\s*found|unavailable)|media\\s*(?:not\\s*found|unavailable)|no\\s*playable|this\\s*video\\s*cannot\\s*be\\s*played)/i.test(t+' '+b))return 'DEAD';}catch(e){}return 'OK';})()",
+                        ) { result ->
+                            if (result?.contains("DEAD") == true) {
+                                latestError.value("Embed media unavailable")
+                            }
+                        }
                     }
 
                     override fun onReceivedError(
@@ -388,6 +423,28 @@ internal fun NativeEmbedPlayer(
             }
         },
     )
+}
+
+private fun isEmbedAdOrTrackerHost(host: String): Boolean {
+    if (host.isBlank()) return false
+    val blocked = listOf(
+        "druggepoller.com",
+        "rowdymudwort.com",
+        "doubleclick.net",
+        "googlesyndication.com",
+        "googleadservices.com",
+        "googletagmanager.com",
+        "google-analytics.com",
+        "adservice.google.com",
+        "histats.com",
+        "popads.net",
+        "popcash.net",
+        "clarity.ms",
+        "mc.yandex.ru",
+        "scorecardresearch.com",
+        "amung.us",
+    )
+    return blocked.any { domain -> host == domain || host.endsWith(".$domain") }
 }
 
 private fun PlayerView.applySubtitleStyle(sizeSp: Float, opacity: Float, bottomPadding: Float) {

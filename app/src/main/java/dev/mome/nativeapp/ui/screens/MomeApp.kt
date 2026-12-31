@@ -3,6 +3,18 @@ package dev.mome.nativeapp.ui.screens
 import android.net.Uri
 import android.os.Build
 import androidx.activity.compose.BackHandler
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.scaleIn
+import androidx.compose.animation.scaleOut
+import androidx.compose.animation.slideInHorizontally
+import androidx.compose.animation.slideInVertically
+import androidx.compose.animation.slideOutHorizontally
+import androidx.compose.animation.slideOutVertically
+import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.*
 import androidx.compose.ui.draw.alpha
@@ -37,6 +49,15 @@ import java.io.File
 internal val accent = Color.White
 internal val ink = MomeBlack
 private enum class Tab { Home, Search, Downloads, Watchlist, Settings }
+
+private sealed interface MomeScreenTarget {
+    val tier: Int
+    data class ProviderDetail(val ref: ProviderContentRef) : MomeScreenTarget { override val tier = 2 }
+    data class TmdbDetail(val movie: Movie) : MomeScreenTarget { override val tier = 2 }
+    data class CollectionGrid(val name: String) : MomeScreenTarget { override val tier = 1 }
+    data class GenreFeed(val genre: Map<String, String>) : MomeScreenTarget { override val tier = 1 }
+    data class MainTab(val tab: Tab) : MomeScreenTarget { override val tier = 0 }
+}
 
 @Composable
 fun MomeApp() {
@@ -133,7 +154,13 @@ fun MomeApp() {
             }
         }
     }
-    LaunchedEffect(refresh) {
+    LaunchedEffect(refresh, providersReady, providerLoadError, collection, tab) {
+        val needPopular = collection != null || tab == Tab.Search || providerLoadError != null ||
+            (providersReady && providerRepository.installedProviders().isEmpty())
+        if (!needPopular || (movies.isNotEmpty() && refresh == 0)) {
+            if (!needPopular) loading = false
+            return@LaunchedEffect
+        }
         loading = true
         error = null
         try {
@@ -248,7 +275,13 @@ fun MomeApp() {
             contentColor = MaterialTheme.colorScheme.onBackground,
             contentWindowInsets = WindowInsets(0, 0, 0, 0),
             bottomBar = {
-                if (selected == null && selectedProviderContent == null && !searchKeyboardVisible) {
+                AnimatedVisibility(
+                    visible = selected == null && selectedProviderContent == null && !searchKeyboardVisible,
+                    enter = slideInVertically(tween(260, easing = MomeMotion.FastOutCubic)) { it / 2 } +
+                        fadeIn(tween(220)),
+                    exit = slideOutVertically(tween(180, easing = MomeMotion.FastOutCubic)) { it / 2 } +
+                        fadeOut(tween(150)),
+                ) {
                     Column(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalAlignment = Alignment.CenterHorizontally,
@@ -290,93 +323,160 @@ fun MomeApp() {
             ) {
             Box(Modifier.fillMaxSize().then(recordContent)) {
             val movie = selected
-            when {
-                selectedProviderContent != null -> ProviderContentScreen(
-                    item = selectedProviderContent!!,
-                    manager = providerManager,
-                    isSaved = providerWatchlist.any { it.provider.value == selectedProviderContent!!.provider.value && it.link == selectedProviderContent!!.link },
-                    onToggleSaved = { toggleProviderWatchlist(selectedProviderContent!!) },
-                    onBack = { selectedProviderContent = null },
-                    onRelated = { selectedProviderContent = it },
-                    onStoryVisibilityChanged = { storyVisible = it },
-                )
-                movie != null -> MovieDetails(
-                    movie = movie,
-                    onBack = back,
-                    isSaved = movie.id in saved,
-                    onSave = {
-                        saved = if (movie.id in saved) saved - movie.id else saved + movie.id
-                        val savedIds = org.json.JSONArray().apply { saved.forEach(::put) }
-                        libraryPreferences.edit().putString("items", savedIds.toString()).apply()
-                    },
-                    manager = providerManager,
-                    onProviderSelect = { selectedProviderContent = it },
-                    onStoryVisibilityChanged = { storyVisible = it },
-                )
-                collection != null -> Column(Modifier.statusBarsPadding()) {
-                    PageHeader(collection.orEmpty(), back)
-                    MovieGrid(if (collection == "Discover") movies.reversed() else movies) { selected = it }
-                }
-                selectedGenre != null -> {
-                    val genre = selectedGenre!!
-                    screenStateHolder.SaveableStateProvider("provider-catalog-${genre["provider"]}:${genre["filter"]}") {
-                        ProviderGenreScreen(providerManager, genre, onBack = back, onSelect = { selectedProviderContent = it })
+            val providerDetail = selectedProviderContent
+            val genreDetail = selectedGenre
+            val collectionName = collection
+            val currentTarget: MomeScreenTarget = when {
+                providerDetail != null -> MomeScreenTarget.ProviderDetail(providerDetail)
+                movie != null -> MomeScreenTarget.TmdbDetail(movie)
+                collectionName != null -> MomeScreenTarget.CollectionGrid(collectionName)
+                genreDetail != null -> MomeScreenTarget.GenreFeed(genreDetail)
+                else -> MomeScreenTarget.MainTab(tab)
+            }
+            AnimatedContent(
+                targetState = currentTarget,
+                contentKey = { target ->
+                    when (target) {
+                        is MomeScreenTarget.ProviderDetail -> "detail-provider:${target.ref.provider.value}:${target.ref.link}"
+                        is MomeScreenTarget.TmdbDetail -> "detail-movie:${target.movie.type}:${target.movie.id}"
+                        is MomeScreenTarget.CollectionGrid -> "sub-collection:${target.name}"
+                        is MomeScreenTarget.GenreFeed -> "sub-genre:${target.genre["provider"]}:${target.genre["filter"]}"
+                        is MomeScreenTarget.MainTab -> "tab:${target.tab.name}"
                     }
-                }
-                tab == Tab.Downloads -> NativeDownloadsScreen()
-                tab == Tab.Settings -> NativeSettings(
-                    providerManager,
-                    showContinueWatching = watchHistory.enabled,
-                    setContinueWatching = playbackProgress::setEnabled,
-                    refresh = { refresh++; providerRefresh++; tab = Tab.Home },
-                    openProviderManager = providerManagerPage,
-                )
-                tab == Tab.Watchlist -> WatchlistScreen(movies.filter { it.id in saved }, providerWatchlist,
-                    onMovie = { selected = it }, onProvider = { selectedProviderContent = it })
-                tab == Tab.Search -> screenStateHolder.SaveableStateProvider("title-search") {
-                    SearchScreen(
-                        query = query,
-                        onQuery = { query = it },
+                },
+                transitionSpec = {
+                    val targetTier = targetState.tier
+                    val initialTier = initialState.tier
+                    when {
+                        targetTier > initialTier -> {
+                            (slideInHorizontally(tween(320, easing = MomeMotion.FastOutCubic)) { it / 4 } +
+                                scaleIn(initialScale = 0.95f, animationSpec = tween(320, easing = MomeMotion.FastOutCubic)) +
+                                fadeIn(tween(240)))
+                                .togetherWith(
+                                    scaleOut(targetScale = 0.94f, animationSpec = tween(260, easing = MomeMotion.FastOutCubic)) +
+                                        fadeOut(tween(180)),
+                                )
+                        }
+                        targetTier < initialTier -> {
+                            (scaleIn(initialScale = 0.95f, animationSpec = tween(300, easing = MomeMotion.FastOutCubic)) +
+                                fadeIn(tween(260)))
+                                .togetherWith(
+                                    slideOutHorizontally(tween(280, easing = MomeMotion.FastOutCubic)) { it / 4 } +
+                                        scaleOut(targetScale = 0.90f, animationSpec = tween(280, easing = MomeMotion.FastOutCubic)) +
+                                        fadeOut(tween(210)),
+                                )
+                        }
+                        else -> {
+                            (scaleIn(initialScale = 0.97f, animationSpec = tween(240, easing = MomeMotion.FastOutCubic)) +
+                                fadeIn(tween(220, easing = MomeMotion.FastOutCubic)))
+                                .togetherWith(
+                                    scaleOut(targetScale = 0.97f, animationSpec = tween(180, easing = MomeMotion.FastOutCubic)) +
+                                        fadeOut(tween(160)),
+                                )
+                        }
+                    }
+                },
+                label = "momeScreenTransition",
+            ) { target ->
+                when {
+                    target is MomeScreenTarget.ProviderDetail -> ProviderContentScreen(
+                        item = target.ref,
                         manager = providerManager,
-                        popularMovies = movies,
-                        onSelectMovie = { selected = it },
-                        onProviderSelect = { selectedProviderContent = it },
-                        onOpenSettings = {
-                            providerManagerPage = false
-                            tab = Tab.Settings
-                        },
+                        isSaved = providerWatchlist.any { it.provider.value == target.ref.provider.value && it.link == target.ref.link },
+                        onToggleSaved = { toggleProviderWatchlist(target.ref) },
+                        onBack = { selectedProviderContent = null },
+                        onRelated = { selectedProviderContent = it },
+                        onStoryVisibilityChanged = { storyVisible = it },
                     )
-                }
-                providersReady -> screenStateHolder.SaveableStateProvider("provider-home-$activeProviderValue") {
-                    ProviderHomeScreen(
+                    target is MomeScreenTarget.TmdbDetail -> MovieDetails(
+                        movie = target.movie,
+                        onBack = back,
+                        isSaved = target.movie.id in saved,
+                        onSave = {
+                            saved = if (target.movie.id in saved) saved - target.movie.id else saved + target.movie.id
+                            val savedIds = org.json.JSONArray().apply { saved.forEach(::put) }
+                            libraryPreferences.edit().putString("items", savedIds.toString()).apply()
+                        },
+                        manager = providerManager,
+                        onProviderSelect = { selectedProviderContent = it },
+                        onStoryVisibilityChanged = { storyVisible = it },
+                    )
+                    target is MomeScreenTarget.CollectionGrid -> MochySwipeDismissContainer(onDismiss = back) {
+                        Column(Modifier.fillMaxSize().background(MaterialTheme.colorScheme.background).statusBarsPadding()) {
+                            PageHeader(target.name, back)
+                            MovieGrid(if (target.name == "Discover") movies.reversed() else movies) { selected = it }
+                        }
+                    }
+                    target is MomeScreenTarget.GenreFeed -> MochySwipeDismissContainer(onDismiss = back) {
+                        screenStateHolder.SaveableStateProvider("provider-catalog-${target.genre["provider"]}:${target.genre["filter"]}") {
+                            ProviderGenreScreen(providerManager, target.genre, onBack = back, onSelect = { selectedProviderContent = it })
+                        }
+                    }
+                    target is MomeScreenTarget.MainTab && target.tab == Tab.Downloads -> NativeDownloadsScreen()
+                    target is MomeScreenTarget.MainTab && target.tab == Tab.Settings -> NativeSettings(
                         providerManager,
-                        providerRepository.installedProviders().firstOrNull { it.value == activeProviderValue },
-                        providerRefresh,
-                        onSelect = { selectedProviderContent = it },
-                        onSelectGenre = { collection = null; selectedGenre = it },
-                        onOpenSettings = { tab = Tab.Settings },
+                        showContinueWatching = watchHistory.enabled,
+                        setContinueWatching = playbackProgress::setEnabled,
+                        refresh = { refresh++; providerRefresh++; tab = Tab.Home },
+                        openProviderManager = providerManagerPage,
+                    )
+                    target is MomeScreenTarget.MainTab && target.tab == Tab.Watchlist -> WatchlistScreen(
+                        movies.filter { it.id in saved },
+                        providerWatchlist,
+                        onMovie = { selected = it },
+                        onProvider = { selectedProviderContent = it },
+                    )
+                    target is MomeScreenTarget.MainTab && target.tab == Tab.Search -> screenStateHolder.SaveableStateProvider("title-search") {
+                        SearchScreen(
+                            query = query,
+                            onQuery = { query = it },
+                            manager = providerManager,
+                            popularMovies = movies,
+                            onSelectMovie = { selected = it },
+                            onProviderSelect = { selectedProviderContent = it },
+                            onOpenSettings = {
+                                providerManagerPage = false
+                                tab = Tab.Settings
+                            },
+                        )
+                    }
+                    providersReady -> screenStateHolder.SaveableStateProvider("provider-home-$activeProviderValue") {
+                        ProviderHomeScreen(
+                            providerManager,
+                            providerRepository.installedProviders().firstOrNull { it.value == activeProviderValue },
+                            providerRefresh,
+                            onSelect = { selectedProviderContent = it },
+                            onSelectGenre = { collection = null; selectedGenre = it },
+                            onOpenSettings = { tab = Tab.Settings },
+                            continueWatching = continueWatching,
+                            dynamicHomeScreen = dynamicHomeScreen,
+                            onHeroArtwork = { heroArtwork = it },
+                            onScrollFraction = { homeScrollProgress = it },
+                            onFallbackProvider = { fallback ->
+                                activeProviderValue = fallback.value
+                                prefs.edit().putString("activeProvider", fallback.value).apply()
+                            },
+                        )
+                    }
+                    providerLoadError == null || (loading && movies.isEmpty()) -> ProviderHomeLoadingSkeleton()
+                    movies.isNotEmpty() -> HomeScreen(
+                        movies,
+                        onSelect = { selected = it },
+                        onCollection = { collection = it },
                         continueWatching = continueWatching,
                         dynamicHomeScreen = dynamicHomeScreen,
                         onHeroArtwork = { heroArtwork = it },
                         onScrollFraction = { homeScrollProgress = it },
                     )
-                }
-                providerLoadError == null || (loading && movies.isEmpty()) -> ProviderHomeLoadingSkeleton()
-                movies.isNotEmpty() -> HomeScreen(
-                    movies,
-                    onSelect = { selected = it },
-                    onCollection = { collection = it },
-                    continueWatching = continueWatching,
-                    dynamicHomeScreen = dynamicHomeScreen,
-                    onHeroArtwork = { heroArtwork = it },
-                    onScrollFraction = { homeScrollProgress = it },
-                )
-                else -> Column(Modifier.align(Alignment.Center).padding(24.dp)) {
-                    Text(providerLoadError ?: error.orEmpty())
-                    Button(onClick = {
-                        providerInitAttempt++
-                        refresh++
-                    }) { Text("Retry providers") }
+                    else -> Column(Modifier.fillMaxSize(), horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.Center) {
+                        Column(Modifier.padding(24.dp), horizontalAlignment = Alignment.CenterHorizontally) {
+                            Text(providerLoadError ?: error.orEmpty())
+                            Button(onClick = {
+                                providerInitAttempt++
+                                refresh++
+                            }) { Text("Retry providers") }
+                        }
+                    }
                 }
             }
             androidx.compose.ui.viewinterop.AndroidView(

@@ -51,6 +51,7 @@ class NativeProviderRepository(context: Context) {
     private val filesRoot = File(appContext.filesDir, "provider-modules")
     private val lock = Any()
     private val operationLocks = ConcurrentHashMap<String, Mutex>()
+    private val moduleCache = ConcurrentHashMap<String, ProviderModule>()
 
     suspend fun initialize() = withContext(Dispatchers.IO) {
         initializationMutex.withLock {
@@ -241,7 +242,11 @@ class NativeProviderRepository(context: Context) {
             check(writeInstalled(remaining)) { "Could not save provider removal" }
             removed
         }
-        toRemove.forEach { providerDirectory(it).deleteRecursively() }
+        toRemove.forEach {
+            moduleCache.remove("${it.source.author}:${it.value}:${it.version}")
+            MomeFastCache.clearProviderData(it.value, it.source.author)
+            providerDirectory(it).deleteRecursively()
+        }
     }
 
     fun removeProvider(provider: ProviderExtension) = removeProvider(provider.value, provider.source.author)
@@ -255,6 +260,8 @@ class NativeProviderRepository(context: Context) {
     fun getProviderModule(value: String, sourceAuthor: String? = null): ProviderModule? {
         val installed = installedProviders().filter { it.value == value && (sourceAuthor == null || it.source.author == sourceAuthor) }
         val provider = installed.maxByOrNull { it.lastUpdated ?: it.installedAt ?: 0L } ?: return null
+        val memKey = "${provider.source.author}:${provider.value}:${provider.version}"
+        moduleCache[memKey]?.let { return it }
         val directory = providerDirectory(provider)
         val moduleNames = REQUIRED_MODULES + OPTIONAL_MODULES
         val modules = moduleNames.mapNotNull { name ->
@@ -262,7 +269,9 @@ class NativeProviderRepository(context: Context) {
             if (!file.isFile) null else name to runCatching { file.readText(Charsets.UTF_8) }.getOrNull()
         }.filter { it.second != null }.associate { it.first to it.second!! }
         if (REQUIRED_MODULES.any { it !in modules }) return null
-        return ProviderModule(provider.value, provider.source.author, provider.version, modules, directory.lastModified())
+        return ProviderModule(provider.value, provider.source.author, provider.version, modules, directory.lastModified()).also {
+            moduleCache[memKey] = it
+        }
     }
 
     suspend fun module(provider: ProviderExtension, value: String): String? = withContext(Dispatchers.IO) {
@@ -341,6 +350,15 @@ class NativeProviderRepository(context: Context) {
             }
             synchronized(lock) {
                 readInstalled().first { it.value == provider.value && it.source.author == provider.source.author }
+            }.also { updated ->
+                moduleCache["${updated.source.author}:${updated.value}:${updated.version}"] = ProviderModule(
+                    updated.value,
+                    updated.source.author,
+                    updated.version,
+                    modules,
+                    target.lastModified(),
+                )
+                MomeFastCache.clearProviderData(updated.value, updated.source.author)
             }
         }
     }
