@@ -124,6 +124,48 @@ internal fun extractEpisodeBadge(title: String, fallbackIndex: Int): String {
     return "E${num.toString().padStart(2, '0')}"
 }
 
+internal fun extractAudioSpecTag(raw: String): String {
+    val s = raw.lowercase()
+    return when {
+        Regex("""\batmos\b""").containsMatchIn(s) -> "Atmos"
+        Regex("""\btruehd\b""").containsMatchIn(s) -> "TrueHD"
+        Regex("""\b(?:ddp|dd\+|eac3)\s*5\.?1\b""").containsMatchIn(s) -> "DDP 5.1"
+        Regex("""\b(?:dd|ac3)\s*5\.?1\b""").containsMatchIn(s) -> "DD 5.1"
+        Regex("""\baac\b""").containsMatchIn(s) -> "AAC"
+        else -> ""
+    }
+}
+
+internal fun extractCodecTag(raw: String): String {
+    val s = raw.lowercase()
+    val bit10 = Regex("""\b10-?bit\b""").containsMatchIn(s)
+    return when {
+        Regex("""\bav1\b""").containsMatchIn(s) -> if (bit10) "AV1 10-Bit" else "AV1"
+        Regex("""\b(?:hevc|x265|h\.?265)\b""").containsMatchIn(s) -> if (bit10) "HEVC 10-Bit" else "HEVC"
+        Regex("""\b(?:avc|x264|h\.?264)\b""").containsMatchIn(s) -> "x264"
+        else -> ""
+    }
+}
+
+internal fun extractSourceFormatTag(raw: String): String {
+    val s = raw.lowercase()
+    return when {
+        Regex("""\bremux\b""").containsMatchIn(s) -> "Remux"
+        Regex("""\b(?:blu-?ray|bd-?rip|br-?rip)\b""").containsMatchIn(s) -> "BluRay"
+        Regex("""\bweb-?dl\b""").containsMatchIn(s) -> "WEB-DL"
+        Regex("""\bweb-?rip|webrip\b""").containsMatchIn(s) -> "WEBRip"
+        Regex("""\b(?:hc-?hdrip|hd-?rip|hdrip)\b""").containsMatchIn(s) -> "HDRip"
+        CAM_PENALTY_REGEX.containsMatchIn(s) -> "CAM"
+        else -> ""
+    }
+}
+
+private val EMBED_RELEASE_HINT_REGEX =
+    Regex("""(?i)\b(play4u|7movies|cinezo|vidqueen|atlantic|vidy|vidly|embed|universal\s*backup)\b""")
+
+internal fun isEmbedRelease(rawText: String, target: StreamTarget): Boolean =
+    target.directMedia?.type.equals("embed", true) || EMBED_RELEASE_HINT_REGEX.containsMatchIn(rawText)
+
 internal fun isZipOrBatchPack(label: String, url: String = ""): Boolean {
     if (url.isNotBlank() && ZIP_URL_REGEX.containsMatchIn(url)) return true
     if (ZIP_LABEL_REGEX.containsMatchIn(label)) return true
@@ -192,8 +234,7 @@ internal fun cleanDownloadDialogLabel(raw: String, fallback: String = "Video Str
 }
 
 private fun scoreCandidate(rawText: String, target: StreamTarget): Int {
-    val isEmbed = target.directMedia?.type.equals("embed", true) ||
-        Regex("""(?i)\b(play4u|7movies|cinezo|vidqueen|atlantic|vidy|vidly|embed|universal backup)\b""").containsMatchIn(rawText)
+    val isEmbed = isEmbedRelease(rawText, target)
     var score = if (isEmbed) 0 else 1000
     if (target.directMedia != null && !isEmbed) score += 120
     score += when (extractQualityTier(rawText)) {
@@ -205,6 +246,8 @@ private fun scoreCandidate(rawText: String, target: StreamTarget): Int {
         "360p" -> 110
         else -> 240
     }
+    if (extractCodecTag(rawText).contains("HEVC") || extractCodecTag(rawText).contains("AV1")) score += 25
+    if (extractSourceFormatTag(rawText) in setOf("Remux", "BluRay", "WEB-DL")) score += 25
     if (extractCleanLanguages(rawText).isNotBlank()) score += 40
     if (extractFileSizeTag(rawText) != null) score += 20
     if (CAM_PENALTY_REGEX.containsMatchIn(rawText)) score -= 220
@@ -239,6 +282,22 @@ internal data class QualityDownloadItem(
 )
 
 @Immutable
+internal data class MovieReleaseOption(
+    val id: String,
+    val title: String,
+    val quality: String,
+    val codec: String,
+    val sourceFormat: String,
+    val languages: String,
+    val audioSpec: String,
+    val sizeTag: String?,
+    val isDirect: Boolean,
+    val isRecommended: Boolean,
+    val score: Int,
+    val target: StreamTarget,
+)
+
+@Immutable
 internal data class CleanMoviePlan(
     val bestTarget: StreamTarget?,
     val bestQuality: String,
@@ -246,6 +305,10 @@ internal data class CleanMoviePlan(
     val bestSize: String?,
     val downloadOptions: List<QualityDownloadItem>,
     val zipPacks: List<ZipPackOption>,
+    val bestCodec: String = "",
+    val bestFormat: String = "",
+    val releases: List<MovieReleaseOption> = emptyList(),
+    val qualityTiers: List<String> = emptyList(),
 )
 
 @Immutable
@@ -278,27 +341,66 @@ internal fun buildCleanMoviePlan(
     val zipCandidates = allTargets.filter { (ctx, t) -> isZipOrBatchPack("$ctx ${t.title}", t.link) }
     val streamCandidates = allTargets.filterNot { (ctx, t) -> isZipOrBatchPack("$ctx ${t.title}", t.link) }
 
-    val scoredStreams = streamCandidates.sortedByDescending { (ctx, t) -> scoreCandidate(ctx, t) }
-    val winnerPair = scoredStreams.firstOrNull()
-    val bestTarget = winnerPair?.let { (_, top) ->
+    val scoredStreams = streamCandidates
+        .map { (ctx, t) -> Triple(ctx, t, scoreCandidate(ctx, t)) }
+        .sortedByDescending { it.third }
+    val winnerTriple = scoredStreams.firstOrNull()
+    val bestTarget = winnerTriple?.let { (_, top, _) ->
         top.copy(backupLinks = scoredStreams.drop(1).map { it.second }.take(8))
     }
-    val winnerCtx = winnerPair?.first.orEmpty()
+    val winnerCtx = winnerTriple?.first.orEmpty()
     val bestQuality = extractQualityTier(winnerCtx).ifBlank { if (bestTarget != null) "HD" else "" }
     val bestLanguages = extractCleanLanguages(winnerCtx)
     val bestSize = extractFileSizeTag(winnerCtx)
+    val bestCodec = extractCodecTag(winnerCtx)
+    val bestFormat = extractSourceFormatTag(winnerCtx)
+
+    val allPlayableTargets = scoredStreams.map { it.second }
+    val cleanMovieName = cleanMediaLabel(movieTitle, "Movie")
+    val seenReleaseSigs = HashSet<String>()
+    val distinctReleases = ArrayList<MovieReleaseOption>()
+    scoredStreams.forEach { (ctx, t, score) ->
+        val isEmbed = isEmbedRelease(ctx, t)
+        val tier = extractQualityTier(ctx).ifBlank { if (isEmbed) "Auto" else "HD" }
+        val codec = extractCodecTag(ctx)
+        val format = extractSourceFormatTag(ctx)
+        val langs = extractCleanLanguages(ctx)
+        val audioSpec = extractAudioSpecTag(ctx)
+        val sizeTag = extractFileSizeTag(ctx)
+        val sig = listOf(tier, codec, format, langs, sizeTag.orEmpty(), isEmbed.toString()).joinToString("|")
+        if (!seenReleaseSigs.add(sig) && distinctReleases.size >= 4) return@forEach
+        val backups = allPlayableTargets.filter { it.link != t.link }.take(6)
+        distinctReleases += MovieReleaseOption(
+            id = "${distinctReleases.size}:${t.link}",
+            title = cleanMediaLabel(t.title, cleanMovieName).ifBlank { cleanMovieName },
+            quality = tier,
+            codec = codec,
+            sourceFormat = format,
+            languages = langs,
+            audioSpec = audioSpec,
+            sizeTag = sizeTag,
+            isDirect = !isEmbed,
+            isRecommended = distinctReleases.isEmpty() && !isEmbed && format != "CAM",
+            score = score,
+            target = t.copy(backupLinks = backups),
+        )
+    }
+    val cappedReleases = distinctReleases.take(14)
+    val qualityTiers = cappedReleases
+        .map { it.quality }
+        .filter { it.isNotBlank() }
+        .distinct()
+        .sortedBy { qualityTierOrder(it) }
 
     // Keep at most 1 best direct non-embed download per distinct resolution tier
     val downloadByTier = linkedMapOf<String, QualityDownloadItem>()
-    scoredStreams.forEach { (ctx, t) ->
-        val isEmbed = t.directMedia?.type.equals("embed", true) ||
-            Regex("""(?i)\b(play4u|7movies|cinezo|vidqueen|atlantic|vidy|vidly|universal backup)\b""").containsMatchIn(ctx)
-        if (isEmbed) return@forEach
+    scoredStreams.forEach { (ctx, t, _) ->
+        if (isEmbedRelease(ctx, t)) return@forEach
         val tier = extractQualityTier(ctx).ifBlank { "HD" }
         if (tier !in downloadByTier) {
             downloadByTier[tier] = QualityDownloadItem(
                 quality = tier,
-                label = cleanMediaLabel(movieTitle, "Movie"),
+                label = cleanMovieName,
                 target = t,
                 sizeTag = extractFileSizeTag(ctx),
                 languages = extractCleanLanguages(ctx),
@@ -316,6 +418,10 @@ internal fun buildCleanMoviePlan(
         bestSize = bestSize,
         downloadOptions = downloadOptions,
         zipPacks = zipPacks,
+        bestCodec = bestCodec,
+        bestFormat = bestFormat,
+        releases = cappedReleases,
+        qualityTiers = qualityTiers,
     )
 }
 
@@ -652,7 +758,6 @@ internal fun MochyMoviePlayCard(
     Row(
         modifier = modifier
             .fillMaxWidth()
-            .padding(horizontal = 16.dp)
             .press3DTouchLamp(maxTilt = 4.2f, pressedScale = 0.98f, lampStrength = 0.16f)
             .clip(cardShape)
             .background(glassBg, cardShape)
@@ -803,7 +908,6 @@ internal fun MochySeasonZipCard(
     Column(
         modifier = modifier
             .fillMaxWidth()
-            .padding(horizontal = 16.dp, vertical = 10.dp)
             .clip(cardShape)
             .background(glassBg, cardShape)
             .frostGrainOverlay()

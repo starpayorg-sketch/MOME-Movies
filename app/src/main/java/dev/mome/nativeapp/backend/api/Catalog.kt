@@ -48,6 +48,65 @@ internal suspend fun fetchPopular(): List<Movie> = withContext(Dispatchers.IO) {
     }
 }
 
+private const val TMDB_TRENDING_API_KEY = "426a40c5472a731b577da9abc723b103"
+private const val TMDB_TRENDING_URL = "https://api.themoviedb.org/3/trending/all/day?api_key=$TMDB_TRENDING_API_KEY&page=1"
+private const val TMDB_POSTER_BASE = "https://image.tmdb.org/t/p/w342"
+private const val TMDB_BACKDROP_BASE = "https://image.tmdb.org/t/p/w780"
+
+internal fun peekCachedTmdbTrendingTop10(): List<Movie> =
+    MomeFastCache.getRawText("tmdb", "trending_all_day", 24L * 60L * 60L * 1000L)
+        ?.let(::parseTmdbTrendingTop10)
+        .orEmpty()
+
+internal suspend fun fetchTmdbTrendingTop10(forceRefresh: Boolean = false): List<Movie> = withContext(Dispatchers.IO) {
+    val cached = if (forceRefresh) null else MomeFastCache.getRawText("tmdb", "trending_all_day", 30L * 60L * 1000L)
+    val body = cached ?: runCatching {
+        fetchJsonText(TMDB_TRENDING_URL).also { MomeFastCache.putRawText("tmdb", "trending_all_day", it) }
+    }.getOrElse {
+        MomeFastCache.getRawText("tmdb", "trending_all_day", 24L * 60L * 60L * 1000L).orEmpty()
+    }
+    if (body.isBlank()) return@withContext emptyList()
+    parseTmdbTrendingTop10(body)
+}
+
+private fun parseTmdbTrendingTop10(rawJson: String): List<Movie> = runCatching {
+    val results = JSONObject(rawJson).optJSONArray("results") ?: return emptyList()
+    val seen = HashSet<String>()
+    val out = ArrayList<Movie>(10)
+    for (i in 0 until results.length()) {
+        val obj = results.optJSONObject(i) ?: continue
+        val mediaType = obj.optString("media_type")
+        if (mediaType == "person") continue
+        val id = obj.optLong("id", 0L).takeIf { it > 0L }?.toString() ?: continue
+        if (!seen.add(id)) continue
+        val posterPath = obj.optString("poster_path").takeUnless { it.isBlank() || it == "null" }.orEmpty()
+        val backdropPath = obj.optString("backdrop_path").takeUnless { it.isBlank() || it == "null" }.orEmpty()
+        val poster = if (posterPath.isNotEmpty()) TMDB_POSTER_BASE + posterPath else if (backdropPath.isNotEmpty()) TMDB_BACKDROP_BASE + backdropPath else ""
+        if (poster.isBlank()) continue
+        val backdrop = if (backdropPath.isNotEmpty()) TMDB_BACKDROP_BASE + backdropPath else poster
+        val title = obj.optString("title").takeUnless { it.isBlank() || it == "null" }
+            ?: obj.optString("name").takeUnless { it.isBlank() || it == "null" }
+            ?: continue
+        val release = obj.optString("release_date").takeUnless { it.isBlank() || it == "null" }
+            ?: obj.optString("first_air_date").takeUnless { it.isBlank() || it == "null" }
+            ?: ""
+        val ratingVal = obj.optDouble("vote_average", 0.0)
+        val rating = if (ratingVal > 0.0) "%.1f".format(ratingVal) else ""
+        out += Movie(
+            id = id,
+            title = title,
+            poster = poster,
+            backdrop = backdrop,
+            overview = obj.optString("overview").takeUnless { it == "null" }.orEmpty(),
+            rating = rating,
+            type = if (mediaType == "tv") "series" else "movie",
+            year = release.take(4),
+        )
+        if (out.size >= 10) break
+    }
+    out
+}.getOrDefault(emptyList())
+
 internal suspend fun searchMovies(query: String, catalogType: String, sortByRating: Boolean = true): List<Movie> {
     val matches = catalogMovies(catalogType, "search=${Uri.encode(query)}")
     return if (sortByRating) matches.sortedByDescending { it.rating.toFloatOrNull() ?: 0f } else matches

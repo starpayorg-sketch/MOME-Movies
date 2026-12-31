@@ -136,6 +136,20 @@ import dev.mome.nativeapp.ProviderContentRef
                 )
             }
             if (continueWatching != null) item(key = "continue-watching") { continueWatching() }
+            if (movies.isNotEmpty()) item(key = "home-top10") {
+                val topTenFallback = remember(movies) {
+                    movies.take(10).map { movie ->
+                        TopTenSpotlightItem(
+                            id = "popular:${movie.id}",
+                            title = movie.title,
+                            posterUrl = movie.poster,
+                            year = movie.year,
+                            onOpen = { onSelect(movie) },
+                        )
+                    }
+                }
+                TopTenSpotlightRow(items = topTenFallback, palette = palette)
+            }
             item { MovieRow("Popular right now", movies, onSelect, onCollection, palette, dynamicHomeScreen) }
             item { MovieRow("Discover", movies.reversed(), onSelect, onCollection, palette, dynamicHomeScreen) }
         }
@@ -243,10 +257,10 @@ import dev.mome.nativeapp.ProviderContentRef
         item(key = "synopsis-providers") {
             Column(Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 12.dp)) {
                 Text(
-                    "Find this title in your providers",
+                    "Watch & Sources",
                     Modifier.padding(bottom = 12.dp),
                     color = MomeOnSurface,
-                    style = MaterialTheme.typography.titleLarge,
+                    style = MaterialTheme.typography.titleLarge.copy(fontWeight = FontWeight.Bold),
                 )
                 StreamPicker(movie, manager, onProviderSelect, palette)
             }
@@ -254,23 +268,15 @@ import dev.mome.nativeapp.ProviderContentRef
     }
 
     if (searchOpen) {
-        androidx.compose.ui.window.Dialog(
-            onDismissRequest = { searchOpen = false },
-            properties = androidx.compose.ui.window.DialogProperties(usePlatformDefaultWidth = false),
-        ) {
-            Column(Modifier.fillMaxSize().background(MaterialTheme.colorScheme.background).padding(horizontal = 18.dp)) {
-                PageHeader("${movie.title} · Providers", back = { searchOpen = false })
-                ProviderSearchResults(
-                    query = movie.title,
-                    manager = manager,
-                    onSelect = { item ->
-                        searchOpen = false
-                        onProviderSelect(item)
-                    },
-                    modifier = Modifier.weight(1f),
-                )
-            }
-        }
+        ProviderLookupDialog(
+            title = movie.title,
+            manager = manager,
+            onSelect = { item ->
+                searchOpen = false
+                onProviderSelect(item)
+            },
+            onDismiss = { searchOpen = false },
+        )
     }
     if (storyOpen) TmdbStoryDialog(
         storyIdentity, movie.title, movie.overview, movie.backdrop.ifBlank { movie.poster },

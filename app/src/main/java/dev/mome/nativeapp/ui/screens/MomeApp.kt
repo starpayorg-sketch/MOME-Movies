@@ -455,6 +455,7 @@ fun MomeApp() {
                             dynamicHomeScreen = dynamicHomeScreen,
                             onHeroArtwork = { heroArtwork = it },
                             onScrollFraction = { homeScrollProgress = it },
+                            onOpenTmdb = { selected = it },
                             onFallbackProvider = { fallback ->
                                 activeProviderValue = fallback.value
                                 prefs.edit().putString("activeProvider", fallback.value).apply()

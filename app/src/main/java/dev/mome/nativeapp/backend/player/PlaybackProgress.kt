@@ -55,7 +55,18 @@ internal class PlaybackProgress(context: Context) {
         val position = positionMs.coerceAtLeast(0)
         val duration = durationMs.coerceAtLeast(0)
         if (position >= duration - minOf(10_000L, duration / 10)) {
-            preferences.edit().remove(resumeKey).apply()
+            val previous = savedRecord(resumeKey)
+            val identity = media?.toJson() ?: previous?.optJSONObject("media")
+            preferences.edit().putString(
+                resumeKey,
+                JSONObject()
+                    .put("positionMs", duration)
+                    .put("durationMs", duration)
+                    .put("updatedAt", System.currentTimeMillis())
+                    .put("completed", true)
+                    .put("media", identity)
+                    .toString(),
+            ).apply()
         } else {
             val previous = savedRecord(resumeKey)
             val identity = media?.toJson() ?: previous?.optJSONObject("media")
@@ -97,10 +108,26 @@ internal class PlaybackProgress(context: Context) {
         ContinueWatchingState(true, items)
     }
 
+    fun allProgress(): Map<String, SavedPlaybackProgress> = synchronized(lock) {
+        if (!enabled) return@synchronized emptyMap()
+        preferences.all.mapNotNull { (key, value) ->
+            if (key == ENABLED_KEY) return@mapNotNull null
+            val record = (value as? String)?.let { runCatching { JSONObject(it) }.getOrNull() } ?: return@mapNotNull null
+            key to record.progress()
+        }.toMap()
+    }
+
     fun observe() = callbackFlow {
         val listener = SharedPreferences.OnSharedPreferenceChangeListener { _, _ -> trySend(snapshot()) }
         preferences.registerOnSharedPreferenceChangeListener(listener)
         trySend(snapshot())
+        awaitClose { preferences.unregisterOnSharedPreferenceChangeListener(listener) }
+    }.conflate()
+
+    fun observeAllProgress() = callbackFlow {
+        val listener = SharedPreferences.OnSharedPreferenceChangeListener { _, _ -> trySend(allProgress()) }
+        preferences.registerOnSharedPreferenceChangeListener(listener)
+        trySend(allProgress())
         awaitClose { preferences.unregisterOnSharedPreferenceChangeListener(listener) }
     }.conflate()
 
