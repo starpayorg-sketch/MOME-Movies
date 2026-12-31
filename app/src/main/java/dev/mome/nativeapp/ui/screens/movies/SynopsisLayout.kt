@@ -3,14 +3,17 @@
 package dev.mome.nativeapp.ui.screens
 
 import android.os.Build
+import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateContentSize
+import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.scaleIn
 import androidx.compose.animation.scaleOut
+import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -46,6 +49,7 @@ import androidx.compose.ui.graphics.layer.drawLayer
 import androidx.compose.ui.graphics.rememberGraphicsLayer
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.layout.positionInRoot
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.painterResource
@@ -55,12 +59,17 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.util.lerp
 import coil.compose.AsyncImage
 import coil.compose.SubcomposeAsyncImage
 import coil.compose.SubcomposeAsyncImageContent
 import coil.request.ImageRequest
+import dev.mome.nativeapp.ProviderFailover
 import dev.mome.nativeapp.R
+import kotlin.math.PI
+import kotlin.math.sin
 
 internal data class SynopsisAction(val icon: Int, val label: String, val onClick: () -> Unit)
 
@@ -95,25 +104,95 @@ internal fun SynopsisPage(
     var origin by remember { mutableStateOf(Offset.Zero) }
     val showShare = !loading && title.isNotBlank()
 
+    // Ensure every movie/series gets its transparent PNG logo sticker automatically when provider lacks it
+    val initialLogoUrl = remember(logo, imdbId) { synopsisLogoUrl(logo, imdbId) }
+    var autoResolvedLogo by remember(title, logo, imdbId) { mutableStateOf<String?>(null) }
+    LaunchedEffect(title, initialLogoUrl, imdbId) {
+        if (initialLogoUrl != null || title.isBlank() || loading) return@LaunchedEffect
+        val resolved = runCatching {
+            ProviderFailover.resolveImdbAndLogo(
+                title = title,
+                existingImdb = imdbId.orEmpty(),
+                existingLogo = logo.orEmpty(),
+            )
+        }.getOrNull()
+        if (resolved != null && resolved.logoUrl.isNotBlank()) {
+            autoResolvedLogo = resolved.logoUrl
+        }
+    }
+    val effectiveStickerUrl = initialLogoUrl ?: autoResolvedLogo
+
+    // Mochy-grade spring entry animation for hero sticker & controls
+    val pageEnter = remember(title, artwork) { Animatable(0f) }
+    LaunchedEffect(title, artwork, loading) {
+        if (!loading) {
+            pageEnter.animateTo(1f, MomeMotion.spec(MomeMotionGroup.PAGES))
+        }
+    }
+
     MochySwipeDismissContainer(onDismiss = onBack) {
-    BoxWithConstraints(Modifier.fillMaxSize().background(palette.wash).clipToBounds()) {
+    BoxWithConstraints(
+        Modifier
+            .fillMaxSize()
+            .background(palette.wash)
+            .clipToBounds()
+            .onGloballyPositioned { origin = it.positionInRoot() },
+    ) {
         val density = androidx.compose.ui.platform.LocalDensity.current
+        val boxWidthPx = constraints.maxWidth.toFloat().coerceAtLeast(1f)
         val artHeight = (maxWidth / .95f).coerceAtMost(maxHeight * .60f)
         val toolbarHeight = statusHeight + 52.dp
         val titleHeight = (artHeight - 20.dp).coerceAtLeast(toolbarHeight + 54.dp)
+        val statusHeightPx = with(density) { statusHeight.toPx() }
+        val toolbarHeightPx = with(density) { toolbarHeight.toPx() }
         val titleHeightPx = with(density) { titleHeight.toPx() }
-        val showCollapsedTitle by remember(listState, titleHeightPx) {
-            derivedStateOf {
-                listState.firstVisibleItemIndex > 0 ||
-                    listState.firstVisibleItemScrollOffset > (titleHeightPx * 0.65f)
-            }
+
+        var detailsHeightPx by remember(title) { mutableIntStateOf(0) }
+        var stickerSizePx by remember(title, effectiveStickerUrl) { mutableStateOf(IntSize.Zero) }
+        var toolbarSlotCenterInRoot by remember(share) {
+            mutableStateOf<Offset?>(null)
+        }
+        var toolbarSlotSize by remember(share) {
+            mutableStateOf(IntSize((boxWidthPx * 0.45f).toInt(), with(density) { 44.dp.toPx() }.toInt()))
+        }
+
+        val restCenterY = remember(titleHeightPx, toolbarHeightPx, detailsHeightPx, stickerSizePx) {
+            val padBottomPx = with(density) { 8.dp.toPx() }
+            val heroH = stickerSizePx.height.toFloat().coerceAtLeast(with(density) { 48.dp.toPx() })
+            (titleHeightPx - padBottomPx - detailsHeightPx.toFloat() - heroH / 2f)
+                .coerceAtLeast(toolbarHeightPx + with(density) { 28.dp.toPx() })
+        }
+        val barCenterX = (toolbarSlotCenterInRoot?.let { it.x - origin.x } ?: (boxWidthPx / 2f))
+        val barCenterY = (toolbarSlotCenterInRoot?.let { it.y - origin.y }
+            ?: (statusHeightPx + with(density) { 26.dp.toPx() }))
+        val travelPx = (restCenterY - barCenterY).coerceAtLeast(with(density) { 120.dp.toPx() })
+
+        val flyProgress: () -> Float = {
+            if (listState.firstVisibleItemIndex > 0) 1f
+            else (listState.firstVisibleItemScrollOffset / travelPx).coerceIn(0f, 1f)
         }
         val scrollProgress: () -> Float = {
             if (listState.firstVisibleItemIndex > 0) 1f
             else (listState.firstVisibleItemScrollOffset / titleHeightPx.coerceAtLeast(1f)).coerceIn(0f, 1f)
         }
 
-        val record = if (supportsBlur) Modifier.onGloballyPositioned { origin = it.positionInRoot() }
+        val maxBarStickerH = with(density) { 28.dp.toPx() }
+        val maxBarStickerW = (toolbarSlotSize.width - with(density) { 28.dp.toPx() })
+            .coerceAtLeast(with(density) { 84.dp.toPx() })
+        val endScale = remember(stickerSizePx, maxBarStickerH, maxBarStickerW) {
+            if (stickerSizePx.width > 0 && stickerSizePx.height > 0) {
+                minOf(
+                    maxBarStickerH / stickerSizePx.height.toFloat(),
+                    maxBarStickerW / stickerSizePx.width.toFloat(),
+                ).coerceIn(0.22f, 0.78f)
+            } else 0.44f
+        }
+        val compactPillWidthDp = remember(stickerSizePx, endScale, maxBarStickerW) {
+            val scaledW = stickerSizePx.width.toFloat() * endScale
+            with(density) { (scaledW + 34.dp.toPx()).coerceIn(92.dp.toPx(), maxBarStickerW + 28.dp.toPx()).toDp() }
+        }
+
+        val record = if (supportsBlur) Modifier
             .drawWithContent {
                 cardLayer.record { this@drawWithContent.drawContent() }
                 drawLayer(cardLayer)
@@ -141,6 +220,10 @@ internal fun SynopsisPage(
                 contentPadding = PaddingValues(bottom = 28.dp),
             ) {
                 item(key = "synopsis-hero") {
+                    val slotHeightDp = remember(stickerSizePx, artHeight) {
+                        val measuredDp = with(density) { stickerSizePx.height.toDp() }
+                        measuredDp.coerceIn(48.dp, artHeight * .30f)
+                    }
                     Box(Modifier.fillMaxWidth().heightIn(min = titleHeight), contentAlignment = Alignment.BottomCenter) {
                         if (loading) {
                             MomeShimmer(Modifier.padding(bottom = 12.dp).size(200.dp, 38.dp), radius = 9.dp)
@@ -149,10 +232,20 @@ internal fun SynopsisPage(
                                 Modifier.fillMaxWidth().padding(top = toolbarHeight, bottom = 8.dp),
                                 horizontalAlignment = Alignment.CenterHorizontally,
                             ) {
-                                SynopsisWordmark(title, synopsisLogoUrl(logo, imdbId), artHeight * .30f)
+                                // Invisible layout spacer matching flying sticker resting height above details row
+                                Spacer(Modifier.height(slotHeightDp))
                                 val line = details.filter(String::isNotBlank).distinct().joinToString("  ·  ")
                                 if (line.isNotEmpty()) Text(
-                                    line, Modifier.padding(start = 24.dp, end = 24.dp, top = 5.dp),
+                                    line,
+                                    Modifier
+                                        .padding(start = 24.dp, end = 24.dp, top = 5.dp)
+                                        .onSizeChanged { detailsHeightPx = it.height }
+                                        .graphicsLayer {
+                                            val t = flyProgress()
+                                            val enter = pageEnter.value.coerceIn(0f, 1f)
+                                            alpha = ((1f - t * 2.5f).coerceIn(0f, 1f)) * enter
+                                            translationY = -t * with(density) { 10.dp.toPx() } + (1f - enter) * with(density) { 10.dp.toPx() }
+                                        },
                                     color = Color.White.copy(.82f), style = MaterialTheme.typography.bodySmall,
                                     textAlign = TextAlign.Center, maxLines = 2, overflow = TextOverflow.Ellipsis,
                                 )
@@ -162,7 +255,18 @@ internal fun SynopsisPage(
                 }
                 if (onPlay != null || onDownload != null || loading || secondaryAction != null || onSave != null) {
                     item(key = "synopsis-actions") {
-                        SynopsisActions(secondaryAction, onPlay, playLabel, onDownload, onSave, saved, loading)
+                        Box(
+                            Modifier.graphicsLayer {
+                                val enter = pageEnter.value.coerceIn(0f, 1f)
+                                alpha = enter
+                                translationY = (1f - enter) * with(density) { 14.dp.toPx() }
+                                val s = 0.94f + 0.06f * enter
+                                scaleX = s
+                                scaleY = s
+                            },
+                        ) {
+                            SynopsisActions(secondaryAction, onPlay, playLabel, onDownload, onSave, saved, loading)
+                        }
                     }
                 }
                 content(palette)
@@ -172,17 +276,71 @@ internal fun SynopsisPage(
         SynopsisTopFade(
             backdrop, origin, palette.wash,
             Modifier.fillMaxWidth().height(toolbarHeight + 16.dp).graphicsLayer {
-                alpha = if (listState.firstVisibleItemIndex > 0) 1f else {
-                    val threshold = titleHeightPx
-                    ((listState.firstVisibleItemScrollOffset - threshold * .55f) / (threshold * .30f).coerceAtLeast(1f))
-                        .coerceIn(0f, 1f)
-                }
+                val t = flyProgress()
+                alpha = ((t - 0.35f) / 0.50f).coerceIn(0f, 1f)
             },
         )
         SynopsisToolbar(
-            backdrop, origin, title, showCollapsedTitle, showShare, onBack, onRefresh, onExplore,
-            Modifier.fillMaxWidth().windowInsetsPadding(WindowInsets.statusBarsIgnoringVisibility).height(52.dp),
+            backdrop = backdrop,
+            origin = origin,
+            title = title,
+            pillFraction = {
+                val t = flyProgress()
+                ((t - 0.48f) / 0.48f).coerceIn(0f, 1f)
+            },
+            pillWidth = compactPillWidthDp,
+            onCenterSlotPositioned = { centerOffset, size ->
+                toolbarSlotCenterInRoot = centerOffset
+                toolbarSlotSize = size
+            },
+            share = showShare,
+            back = onBack,
+            refresh = onRefresh,
+            explore = onExplore,
+            modifier = Modifier.fillMaxWidth().windowInsetsPadding(WindowInsets.statusBarsIgnoringVisibility).height(52.dp),
         )
+
+        // Hero PNG sticker continuously gliding from poster center into toolbar pill box on scroll
+        if (!loading && title.isNotBlank()) {
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .wrapContentHeight()
+                    .onSizeChanged { stickerSizePx = it }
+                    .graphicsLayer {
+                        val t = flyProgress()
+                        val eased = MomeMotion.FastOutCubic.transform(t)
+                        val enter = pageEnter.value.coerceIn(0f, 1f)
+                        val entryScale = 0.88f + 0.12f * enter
+                        val curScale = lerp(entryScale, endScale, eased)
+                        val arcLift = sin(t * PI).toFloat() * with(density) { 12.dp.toPx() }
+                        val cx = lerp(boxWidthPx / 2f, barCenterX, eased)
+                        val cy = lerp(restCenterY, barCenterY, eased) - arcLift
+                        translationX = cx - boxWidthPx / 2f
+                        translationY = cy - stickerSizePx.height / 2f
+                        scaleX = curScale
+                        scaleY = curScale
+                        transformOrigin = TransformOrigin.Center
+                        alpha = enter
+                    },
+                contentAlignment = Alignment.Center,
+            ) {
+                AnimatedContent(
+                    targetState = effectiveStickerUrl,
+                    transitionSpec = {
+                        fadeIn(tween(240)) togetherWith fadeOut(tween(150))
+                    },
+                    label = "heroStickerCrossfade",
+                ) { stickerUrl ->
+                    SynopsisWordmark(
+                        title = title,
+                        logo = stickerUrl,
+                        maxWidth = maxWidth * 0.78f,
+                        maxHeight = artHeight * .28f,
+                    )
+                }
+            }
+        }
     }
     }
 }
@@ -262,18 +420,34 @@ private fun SynopsisArtwork(
 }
 
 @Composable
-private fun SynopsisWordmark(title: String, logo: String?, maxHeight: Dp) {
+private fun SynopsisWordmark(title: String, logo: String?, maxWidth: Dp, maxHeight: Dp) {
     val text: @Composable () -> Unit = {
         Text(
-            title, Modifier.padding(horizontal = 24.dp),
-            style = MaterialTheme.typography.displayLarge, color = Color.White,
-            textAlign = TextAlign.Center, maxLines = 2, overflow = TextOverflow.Ellipsis,
+            title,
+            Modifier.widthIn(max = maxWidth).padding(horizontal = 16.dp),
+            style = MaterialTheme.typography.displayLarge,
+            color = Color.White,
+            textAlign = TextAlign.Center,
+            maxLines = 2,
+            overflow = TextOverflow.Ellipsis,
         )
     }
     if (logo == null) text() else SubcomposeAsyncImage(
-        logo, title, contentScale = ContentScale.Fit,
-        loading = { text() }, error = { text() },
-        success = { SubcomposeAsyncImageContent(Modifier.fillMaxWidth(.82f).height(maxHeight)) },
+        model = logo,
+        contentDescription = title,
+        contentScale = ContentScale.Fit,
+        alignment = Alignment.Center,
+        loading = { text() },
+        error = { text() },
+        success = { state ->
+            val ratio = state.painter.intrinsicSize.let { sz ->
+                if (sz.width > 1f && sz.height > 1f) (sz.width / sz.height).coerceIn(0.6f, 6f) else 2.6f
+            }
+            val heightFromW = (maxWidth / ratio)
+            val targetH = minOf(maxHeight, heightFromW).coerceAtLeast(36.dp)
+            val targetW = (targetH * ratio).coerceAtMost(maxWidth)
+            SubcomposeAsyncImageContent(Modifier.size(width = targetW, height = targetH))
+        },
     )
 }
 
@@ -282,7 +456,9 @@ private fun SynopsisToolbar(
     backdrop: GraphicsLayer?,
     origin: Offset,
     title: String,
-    showCollapsedTitle: Boolean,
+    pillFraction: () -> Float,
+    pillWidth: Dp,
+    onCenterSlotPositioned: (Offset, IntSize) -> Unit,
     share: Boolean,
     back: () -> Unit,
     refresh: (() -> Unit)?,
@@ -297,36 +473,34 @@ private fun SynopsisToolbar(
                 Icon(painterResource(R.drawable.provider_back), "Back", Modifier.size(22.dp), tint = Color.White)
             }
         }
-        val collapsedAlpha by animateFloatAsState(
-            targetValue = if (showCollapsedTitle) 1f else 0f,
-            animationSpec = MomeMotion.Header,
-            label = "synopsisCollapsedTitle",
-        )
-        Box(Modifier.weight(1f).padding(horizontal = 8.dp), contentAlignment = Alignment.Center) {
-            if (collapsedAlpha > 0.01f) {
-                SynopsisGlassSurface(
-                    backdrop,
-                    origin,
-                    Modifier
-                        .height(44.dp)
-                        .graphicsLayer {
-                            alpha = collapsedAlpha
-                            val s = 0.92f + 0.08f * collapsedAlpha
-                            scaleX = s
-                            scaleY = s
-                        }
-                        .padding(horizontal = 16.dp),
-                ) {
-                    Text(
-                        title,
-                        style = MaterialTheme.typography.titleMedium,
-                        color = Color.White,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                        textAlign = TextAlign.Center,
+        Box(
+            Modifier
+                .weight(1f)
+                .padding(horizontal = 8.dp)
+                .onGloballyPositioned { coords ->
+                    val root = coords.positionInRoot()
+                    onCenterSlotPositioned(
+                        Offset(root.x + coords.size.width / 2f, root.y + coords.size.height / 2f),
+                        coords.size,
                     )
-                }
-            }
+                },
+            contentAlignment = Alignment.Center,
+        ) {
+            // Compact frosted pill box fades/scales smoothly right behind the landed PNG sticker
+            SynopsisGlassSurface(
+                backdrop = backdrop,
+                origin = origin,
+                modifier = Modifier
+                    .width(pillWidth)
+                    .height(44.dp)
+                    .graphicsLayer {
+                        val f = pillFraction()
+                        alpha = f
+                        val s = 0.86f + 0.14f * f
+                        scaleX = s
+                        scaleY = s
+                    },
+            ) {}
         }
         if (share) {
             Box {

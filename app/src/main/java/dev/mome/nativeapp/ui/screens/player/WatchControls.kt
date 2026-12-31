@@ -51,12 +51,14 @@ import androidx.media3.common.Player
 import androidx.media3.common.TrackSelectionParameters
 import androidx.media3.common.Tracks
 import androidx.media3.ui.AspectRatioFrameLayout
+import dev.mome.nativeapp.DEFAULT_AUDIO_LANGUAGE
 import dev.mome.nativeapp.R
 import dev.mome.nativeapp.SkipSegment
 import dev.mome.nativeapp.Source
 import dev.mome.nativeapp.effectiveLanguage
 import dev.mome.nativeapp.effectiveQuality
 import dev.mome.nativeapp.languageDisplayName
+import dev.mome.nativeapp.parseLanguageFromText
 import kotlinx.coroutines.delay
 import kotlin.math.roundToInt
 
@@ -346,6 +348,8 @@ internal fun VideoOverlay(
     activeSkipSegment: SkipSegment? = null,
     onSkipIntro: (Long) -> Unit = {},
     showStats: Boolean = false,
+    suppressCenterLoader: Boolean = false,
+    preferredAudioLang: String = DEFAULT_AUDIO_LANGUAGE,
 ) {
     val isPortrait = LocalConfiguration.current.orientation == Configuration.ORIENTATION_PORTRAIT
     var visible by remember(player) { mutableStateOf(true) }
@@ -390,13 +394,19 @@ internal fun VideoOverlay(
                 return languageDisplayName(lang).take(9)
             }
             val lbl = fmt.label?.trim().orEmpty()
-            if (lbl.isNotEmpty()) return lbl.take(9)
+            val parsedLabel = parseLanguageFromText(lbl)
+            if (parsedLabel.isNotBlank()) return parsedLabel.take(9)
+            if (lbl.isNotEmpty() && !lbl.equals("audio", true)) return lbl.take(9)
         }
         return fallback
     }
 
-    val dubFallback = source?.effectiveLanguage().orEmpty().ifBlank { "Audio" }
-    val audioLabel = remember(tracks, trackParams, dubFallback) { shortTrackLabel(C.TRACK_TYPE_AUDIO, dubFallback) }
+    val dubFallback = source?.effectiveLanguage().orEmpty()
+        .ifBlank { preferredAudioLang }
+        .ifBlank { DEFAULT_AUDIO_LANGUAGE }
+    val audioLabel = remember(tracks, trackParams, dubFallback, preferredAudioLang) {
+        shortTrackLabel(C.TRACK_TYPE_AUDIO, dubFallback)
+    }
     val captionLabel = remember(tracks, trackParams) { shortTrackLabel(C.TRACK_TYPE_TEXT, "Off") }
     val speedText = if (speed % 1f == 0f) "${speed.toInt()}.0x" else "${speed}x"
     val resizeText = when (resize) {
@@ -689,7 +699,7 @@ internal fun VideoOverlay(
                             ) {
                                 onPrevious?.invoke()
                             }
-                            if (buffering)
+                            if (buffering && !suppressCenterLoader)
                                 Box(
                                     Modifier.size((if (fullscreen && !isPortrait) 64 else 54).dp)
                                         .background(glass, CircleShape)
@@ -703,7 +713,7 @@ internal fun VideoOverlay(
                                         strokeWidth = 2.5.dp,
                                     )
                                 }
-                            else {
+                            else if (!buffering) {
                                 val haptics = rememberMomeHaptics()
                                 val ended = player?.playbackState == Player.STATE_ENDED
                                 val centerSize = if (fullscreen && !isPortrait) 64 else 54

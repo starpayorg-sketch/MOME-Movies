@@ -1,6 +1,7 @@
 package dev.mome.nativeapp.ui.screens
 
 import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.RepeatMode
@@ -10,7 +11,13 @@ import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
+import androidx.compose.animation.scaleIn
+import androidx.compose.animation.scaleOut
+import androidx.compose.animation.slideInVertically
+import androidx.compose.animation.slideOutVertically
 import androidx.compose.animation.togetherWith
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -244,69 +251,96 @@ internal fun ProviderLookupDialog(
     val providers = remember(manager) { manager.repository.installedProviders() }
     var activeFilter by remember(title, initialProviderValue) { mutableStateOf(initialProviderValue) }
     val haptics = rememberMomeHaptics()
+    val scope = rememberCoroutineScope()
+    var visible by remember { mutableStateOf(false) }
+    LaunchedEffect(Unit) { visible = true }
+
+    fun dismissAnimated() {
+        scope.launch {
+            visible = false
+            delay(180)
+            onDismiss()
+        }
+    }
 
     Dialog(
-        onDismissRequest = onDismiss,
+        onDismissRequest = ::dismissAnimated,
         properties = DialogProperties(usePlatformDefaultWidth = false),
     ) {
-        Column(
-            modifier = Modifier
-                .fillMaxSize()
-                .background(MaterialTheme.colorScheme.background)
-                .statusBarsPadding()
-                .navigationBarsPadding()
-                .padding(horizontal = 18.dp),
+        AnimatedVisibility(
+            visible = visible,
+            enter = slideInVertically(tween(280, easing = MomeMotion.FastOutCubic)) { it / 10 } +
+                scaleIn(initialScale = 0.94f, animationSpec = tween(280, easing = MomeMotion.FastOutCubic)) +
+                fadeIn(tween(220)),
+            exit = slideOutVertically(tween(200, easing = MomeMotion.FastOutCubic)) { it / 10 } +
+                scaleOut(targetScale = 0.94f, animationSpec = tween(200, easing = MomeMotion.FastOutCubic)) +
+                fadeOut(tween(160)),
         ) {
-            PageHeader("$title · Sources", back = onDismiss)
+            Column(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .background(MaterialTheme.colorScheme.background)
+                    .statusBarsPadding()
+                    .navigationBarsPadding()
+                    .padding(horizontal = 18.dp),
+            ) {
+                PageHeader("$title · Sources", back = ::dismissAnimated)
 
-            if (providers.size > 1) {
-                LazyRow(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(bottom = 10.dp)
-                        .springEdge(horizontal = true),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                ) {
-                    item(key = "all-providers") {
-                        val isAll = activeFilter == null
-                        ProviderFilterChip(
-                            label = "All (${providers.size})",
-                            selected = isAll,
-                            onClick = {
-                                haptics.play(MomeHapticCue.TICK)
-                                activeFilter = null
-                            },
-                        )
-                    }
-                    items(providers, key = { it.value }) { provider ->
-                        val selected = activeFilter == provider.value
-                        ProviderFilterChip(
-                            label = provider.displayName.ifBlank { provider.value },
-                            selected = selected,
-                            onClick = {
-                                haptics.play(MomeHapticCue.TICK)
-                                activeFilter = provider.value
-                            },
-                        )
+                if (providers.size > 1) {
+                    LazyRow(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(bottom = 10.dp)
+                            .springEdge(horizontal = true),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        item(key = "all-providers") {
+                            val isAll = activeFilter == null
+                            ProviderFilterChip(
+                                label = "All (${providers.size})",
+                                selected = isAll,
+                                onClick = {
+                                    haptics.play(MomeHapticCue.TICK)
+                                    activeFilter = null
+                                },
+                            )
+                        }
+                        items(providers, key = { it.value }) { provider ->
+                            val selected = activeFilter == provider.value
+                            ProviderFilterChip(
+                                label = provider.displayName.ifBlank { provider.value },
+                                selected = selected,
+                                onClick = {
+                                    haptics.play(MomeHapticCue.TICK)
+                                    activeFilter = provider.value
+                                },
+                            )
+                        }
                     }
                 }
-            }
 
-            AnimatedContent(
-                targetState = activeFilter,
-                transitionSpec = {
-                    fadeIn(tween(180)) togetherWith fadeOut(tween(120))
-                },
-                modifier = Modifier.weight(1f),
-                label = "providerFilterResults",
-            ) { filterValue ->
-                ProviderSearchResults(
-                    query = title,
-                    manager = manager,
-                    providerValue = filterValue,
-                    onSelect = onSelect,
-                    modifier = Modifier.fillMaxSize(),
-                )
+                AnimatedContent(
+                    targetState = activeFilter,
+                    transitionSpec = {
+                        fadeIn(tween(180)) togetherWith fadeOut(tween(120))
+                    },
+                    modifier = Modifier.weight(1f),
+                    label = "providerFilterResults",
+                ) { filterValue ->
+                    ProviderSearchResults(
+                        query = title,
+                        manager = manager,
+                        providerValue = filterValue,
+                        onSelect = { item ->
+                            scope.launch {
+                                visible = false
+                                delay(160)
+                                onSelect(item)
+                            }
+                        },
+                        modifier = Modifier.fillMaxSize(),
+                    )
+                }
             }
         }
     }

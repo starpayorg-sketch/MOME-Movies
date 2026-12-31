@@ -85,16 +85,18 @@ internal fun parseLanguageFromText(raw: String): String {
     if (raw.isBlank()) return ""
     val found = LANG_PATTERNS.mapNotNull { (re, name) -> if (re.containsMatchIn(raw)) name else null }
     if (found.isNotEmpty()) return found.take(2).joinToString(" + ")
-    val codeMatch = Regex("""(?:^|[\s·|\[(])(en|hi|ta|te|ml|kn|ja|ko|es|fr|de|it|ar|pt|ru)(?:$|[\s·|\])])""", RegexOption.IGNORE_CASE).find(raw)
+    val codeMatch = Regex("""(?:^|[\s·|\[(])(en|hi|ur|ta|te|ml|kn|ja|ko|zh|th|es|fr|de|it|ar|pt|ru)(?:$|[\s·|\])])""", RegexOption.IGNORE_CASE).find(raw)
     return when (codeMatch?.groupValues?.getOrNull(1)?.lowercase(Locale.US)) {
         "en" -> "English"
-        "hi" -> "Hindi"
+        "hi", "ur" -> "Hindi"
         "ta" -> "Tamil"
         "te" -> "Telugu"
         "ml" -> "Malayalam"
         "kn" -> "Kannada"
         "ja" -> "Japanese"
         "ko" -> "Korean"
+        "zh" -> "Chinese"
+        "th" -> "Thai"
         "es" -> "Spanish"
         "fr" -> "French"
         "de" -> "German"
@@ -139,7 +141,7 @@ internal fun languageDisplayName(codeOrLabel: String): String {
 internal fun languageToIsoCodes(langName: String): List<String> {
     val lower = langName.lowercase(Locale.US)
     return when {
-        "hindi" in lower -> listOf("hi", "hin")
+        "hindi" in lower || "urdu" in lower -> listOf("hi", "hin", "ur", "urd")
         "english" in lower -> listOf("en", "eng")
         "tamil" in lower -> listOf("ta", "tam")
         "telugu" in lower -> listOf("te", "tel")
@@ -150,6 +152,8 @@ internal fun languageToIsoCodes(langName: String): List<String> {
         "punjabi" in lower -> listOf("pa", "pan")
         "japanese" in lower -> listOf("ja", "jpn")
         "korean" in lower -> listOf("ko", "kor")
+        "chinese" in lower -> listOf("zh", "chi", "zho", "cmn")
+        "thai" in lower -> listOf("th", "tha")
         "spanish" in lower -> listOf("es", "spa")
         "french" in lower -> listOf("fr", "fra", "fre")
         "german" in lower -> listOf("de", "deu", "ger")
@@ -157,13 +161,26 @@ internal fun languageToIsoCodes(langName: String): List<String> {
     }
 }
 
-internal fun appendPlay4uLanguageParam(url: String, preferredLang: String = DEFAULT_AUDIO_LANGUAGE): String {
+internal fun appendPlay4uLanguageParam(
+    url: String,
+    preferredLang: String = DEFAULT_AUDIO_LANGUAGE,
+    replaceExisting: Boolean = false,
+): String {
     if (url.isBlank()) return url
     val uri = runCatching { Uri.parse(url) }.getOrNull() ?: return url
     val host = uri.host.orEmpty().lowercase(Locale.US)
     if (!host.endsWith("play4u.org")) return url
     val iso = languageToIsoCodes(preferredLang.ifBlank { DEFAULT_AUDIO_LANGUAGE }).firstOrNull() ?: return url
-    return if (uri.getQueryParameter("lang").isNullOrBlank()) {
-        uri.buildUpon().appendQueryParameter("lang", iso).build().toString()
-    } else url
+    val currentLang = uri.getQueryParameter("lang").orEmpty()
+    if (!replaceExisting && currentLang.isNotBlank()) return url
+    if (currentLang.equals(iso, ignoreCase = true)) return url
+    val builder = uri.buildUpon().clearQuery()
+    uri.queryParameterNames
+        .filterNot { it.equals("lang", ignoreCase = true) }
+        .forEach { key ->
+            uri.getQueryParameters(key).forEach { value ->
+                builder.appendQueryParameter(key, value)
+            }
+        }
+    return builder.appendQueryParameter("lang", iso).build().toString()
 }

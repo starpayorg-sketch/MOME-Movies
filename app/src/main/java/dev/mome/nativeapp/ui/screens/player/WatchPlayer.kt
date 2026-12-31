@@ -12,6 +12,15 @@ import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.LocalActivity
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.scaleIn
+import androidx.compose.animation.scaleOut
+import androidx.compose.animation.slideInVertically
+import androidx.compose.animation.slideOutVertically
+import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -54,7 +63,8 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
 private const val SOURCE_STALL_TIMEOUT_MS = 11_000L
-private const val HEADLESS_EXTRACT_TIMEOUT_MS = 16_000L
+private const val HEADLESS_REVEAL_DELAY_MS = 5_500L
+private const val EMBED_LOAD_STALL_TIMEOUT_MS = 16_000L
 
 // Render on the activity window so video, system bars and PiP share one surface.
 private typealias PlayerLayer = @Composable () -> Unit
@@ -79,9 +89,56 @@ internal fun WatchPlayerHost(
     ) {
         Box(Modifier.fillMaxSize()) {
             content()
-            overlay.value?.invoke()
-            request?.let { active ->
-                key(active) { ProviderWatchScreen(active) { request = null } }
+            AnimatedContent(
+                targetState = overlay.value,
+                transitionSpec = {
+                    when {
+                        targetState != null && initialState == null -> {
+                            (slideInVertically(tween(340, easing = MomeMotion.FastOutCubic)) { it / 3 } +
+                                scaleIn(initialScale = 0.92f, animationSpec = tween(340, easing = MomeMotion.FastOutCubic)) +
+                                fadeIn(tween(240)))
+                                .togetherWith(fadeOut(tween(80)))
+                        }
+                        targetState == null && initialState != null -> {
+                            fadeIn(tween(80)) togetherWith (
+                                slideOutVertically(tween(280, easing = MomeMotion.FastOutCubic)) { it / 2 } +
+                                    scaleOut(targetScale = 0.92f, animationSpec = tween(280, easing = MomeMotion.FastOutCubic)) +
+                                    fadeOut(tween(200))
+                                )
+                        }
+                        else -> fadeIn(tween(180)) togetherWith fadeOut(tween(140))
+                    }
+                },
+                label = "nativeOverlayPlayerAnim",
+            ) { activeOverlay ->
+                activeOverlay?.invoke()
+            }
+            AnimatedContent(
+                targetState = request,
+                contentKey = { it },
+                transitionSpec = {
+                    when {
+                        targetState != null && initialState == null -> {
+                            (slideInVertically(tween(340, easing = MomeMotion.FastOutCubic)) { it / 3 } +
+                                scaleIn(initialScale = 0.92f, animationSpec = tween(340, easing = MomeMotion.FastOutCubic)) +
+                                fadeIn(tween(240)))
+                                .togetherWith(fadeOut(tween(80)))
+                        }
+                        targetState == null && initialState != null -> {
+                            fadeIn(tween(80)) togetherWith (
+                                slideOutVertically(tween(280, easing = MomeMotion.FastOutCubic)) { it / 2 } +
+                                    scaleOut(targetScale = 0.92f, animationSpec = tween(280, easing = MomeMotion.FastOutCubic)) +
+                                    fadeOut(tween(200))
+                                )
+                        }
+                        else -> fadeIn(tween(180)) togetherWith fadeOut(tween(140))
+                    }
+                },
+                label = "providerWatchSheetAnim",
+            ) { active ->
+                if (active != null) {
+                    ProviderWatchScreen(active) { request = null }
+                }
             }
             if (castState.controllerSheetOpen) {
                 MomeCastControllerSheet(
@@ -175,6 +232,9 @@ internal fun WatchScreen(
     onExhausted: (suspend () -> Source?)? = null,
     resumeMedia: dev.mome.nativeapp.ResumeMedia? = null,
     tmdbId: String = "",
+    imdbId: String = "",
+    logoUrl: String = "",
+    loadProgress: Float = 0f,
     seasonNum: Int? = null,
     episodeNum: Int? = null,
 ) {
@@ -233,6 +293,7 @@ internal fun WatchScreen(
     var prepared by
         remember(source, attempt) { mutableStateOf(if (source.isTorrent) null else source) }
     var sniffRejectedKeys by remember { mutableStateOf(emptySet<Pair<String, Map<String, String>>>()) }
+    var revealedEmbedUrls by remember(source.resumeKey, attempt) { mutableStateOf(emptySet<String>()) }
     var sniffedStream by
         remember(source.url, source.headers, attempt) { mutableStateOf<Source?>(null) }
     var fetchedSkipSegments by remember(tmdbId, seasonNum, episodeNum) { mutableStateOf<List<SkipSegment>>(emptyList()) }
@@ -319,14 +380,20 @@ internal fun WatchScreen(
         }
     }
     val failLatest by rememberUpdatedState<(String) -> Unit> { message -> failed(message) }
-    LaunchedEffect(activeMedia?.url, activeMedia?.headers, buffering, exhausting, failure, attempt) {
+    LaunchedEffect(activeMedia?.url, activeMedia?.headers, buffering, exhausting, failure, attempt, revealedEmbedUrls) {
         val currentPrepared = activeMedia ?: return@LaunchedEffect
         if (!currentPrepared.type.equals("embed", ignoreCase = true) || !buffering || exhausting || failure.isNotEmpty()) {
             return@LaunchedEffect
         }
-        val timeout = if (currentPrepared.isHeadlessHiddenEmbed()) HEADLESS_EXTRACT_TIMEOUT_MS else SOURCE_STALL_TIMEOUT_MS
-        delay(timeout)
-        failLatest("Stream server timed out")
+        if (currentPrepared.isHeadlessHiddenEmbed() && currentPrepared.url !in revealedEmbedUrls) {
+            // Brief headless extraction window for 7Movies/mirrors; if native sniff fails, fit and run original player visibly
+            delay(HEADLESS_REVEAL_DELAY_MS)
+            revealedEmbedUrls = revealedEmbedUrls + currentPrepared.url
+            buffering = false
+        } else {
+            delay(EMBED_LOAD_STALL_TIMEOUT_MS)
+            failLatest("Stream server timed out")
+        }
     }
     LaunchedEffect(source, attempt) {
         if (!source.isTorrent) return@LaunchedEffect
@@ -423,6 +490,34 @@ internal fun WatchScreen(
         }
     }
     var playing by remember { mutableStateOf(false) }
+    var bufferProgress by remember(source.resumeKey, attempt) { mutableFloatStateOf(0.76f) }
+    val activeEmbedForProgress = activeMedia?.type.equals("embed", ignoreCase = true)
+    LaunchedEffect(source.resumeKey, resolving, buffering, exhausting, playing, activeEmbedForProgress, activeMedia?.url) {
+        if (playing) {
+            bufferProgress = 1f
+            return@LaunchedEffect
+        }
+        if (resolving) {
+            bufferProgress = 0.74f
+            return@LaunchedEffect
+        }
+        if (buffering || exhausting) {
+            var frac = maxOf(loadProgress, 0.76f).coerceAtMost(0.95f)
+            bufferProgress = frac
+            while (frac < 0.95f) {
+                delay(280L)
+                frac = (frac + if (activeEmbedForProgress) 0.025f else 0.035f).coerceAtMost(0.95f)
+                bufferProgress = frac
+            }
+        }
+    }
+    val combinedLoadProgress = remember(resolving, exhausting, buffering, loadProgress, bufferProgress, playing) {
+        when {
+            playing -> 1f
+            resolving -> loadProgress.coerceIn(0.08f, 0.74f)
+            else -> maxOf(loadProgress, bufferProgress).coerceIn(0.10f, 0.98f)
+        }
+    }
     DisposableEffect(playing, view) {
         val old = view.keepScreenOn
         if (playing && prefs.getBoolean("keepScreenOn", true)) view.keepScreenOn = true
@@ -507,10 +602,21 @@ internal fun WatchScreen(
         DownloadSourceDialog(downloadTitle, "Download ${current?.title ?: title}", downloadSources,
             close = { downloadMenu = false }, onQueued = { transferId = it.id }, artwork = art)
     }
+    val palette = rememberSynopsisPalette(art, MaterialTheme.colorScheme.background)
     val canPip =
         Build.VERSION.SDK_INT >= 26 &&
             activity.packageManager.hasSystemFeature(PackageManager.FEATURE_PICTURE_IN_PICTURE)
     val message = failure.ifBlank { if (!resolving && source.url.isBlank()) status else "" }
+    val showStickerLoading = !pip && !playing && message.isEmpty() &&
+        (resolving || exhausting || (buffering && (time < 750L || activeMedia?.type.equals("embed", true))))
+    val loadingStatusLabel = exhaustionStatus.ifBlank {
+        when {
+            resolving && status.isNotBlank() -> status
+            source.isTorrent && prepared == null -> "Preparing torrent…"
+            activeMedia?.type.equals("embed", true) -> "Extracting stream & Hindi audio…"
+            else -> "Buffering stream…"
+        }
+    }
     BoxWithConstraints(Modifier.fillMaxSize()) {
         val miniTransition = motion.position.coerceAtLeast(0f)
         val portrait = (-motion.position).coerceAtLeast(0f)
@@ -619,7 +725,9 @@ internal fun WatchScreen(
                     if (media != null && media.url.isNotBlank())
                         key(source.resumeKey, media.url, media.headers, attempt) {
                         if (isEmbed) {
-                            val headlessHidden = media.isHeadlessHiddenEmbed()
+                            val headlessHidden = media.isHeadlessHiddenEmbed() && media.url !in revealedEmbedUrls
+                            val sniffActiveForUrl = (headlessHidden || (source.url to source.headers) !in sniffRejectedKeys) &&
+                                media.url !in revealedEmbedUrls
                             DisposableEffect(media.url, media.headers) {
                                 engine = null
                                 playing = true
@@ -629,7 +737,7 @@ internal fun WatchScreen(
                                 url = media.url,
                                 headers = media.headers,
                                 modifier = if (headlessHidden) Modifier.size(1.dp).alpha(0f) else Modifier.fillMaxSize(),
-                                enableStreamSniff = headlessHidden || (source.url to source.headers) !in sniffRejectedKeys,
+                                enableStreamSniff = sniffActiveForUrl,
                                 preferredAudioLanguage = preferredAudioLang,
                                 webAudioRequest = webAudioCommand,
                                 onLoadingChanged = { loading ->
@@ -642,10 +750,14 @@ internal fun WatchScreen(
                                 onSkipSegmentsExtracted = { skips ->
                                     if (skips.isNotEmpty()) extractedSkipSegments = skips
                                 },
+                                onEmbedNeedsInteractiveUi = {
+                                    revealedEmbedUrls = revealedEmbedUrls + media.url
+                                    buffering = false
+                                },
                                 onStreamExtracted = { extracted ->
                                     val canUpgradeSniff = sniffedStream == null ||
                                         (!sniffedStream!!.isMasterManifest && extracted.isMasterManifest)
-                                    if ((headlessHidden || (source.url to source.headers) !in sniffRejectedKeys) && canUpgradeSniff) {
+                                    if (sniffActiveForUrl && canUpgradeSniff) {
                                         val prefMatch = if (preferredAudioLang.isNotBlank()) {
                                             extracted.alternatives.firstOrNull {
                                                 !it.type.equals("embed", true) &&
@@ -705,6 +817,20 @@ internal fun WatchScreen(
                             }
                         }
                     if (!pip) {
+                        if (!miniMode) {
+                            MomeStreamLoadingOverlay(
+                                visible = showStickerLoading,
+                                title = title,
+                                logoUrl = logoUrl,
+                                imdbId = imdbId,
+                                posterArt = art,
+                                progress = combinedLoadProgress,
+                                statusText = loadingStatusLabel,
+                                palette = palette,
+                                fullscreen = fullscreen || portraitStage,
+                                modifier = Modifier.matchParentSize(),
+                            )
+                        }
                         if (miniMode) {
                             if (tucked == 0) {
                                 MiniWatchControls(engine, playing, time, length, { motion.settle(0) }, close)
@@ -733,12 +859,7 @@ internal fun WatchScreen(
                         } else if (isEmbed) {
                             val activeMessage = if (exhausting) "" else message
                             val headlessHidden = media?.isHeadlessHiddenEmbed() == true
-                            val effectiveEmbedStatus = exhaustionStatus.ifBlank {
-                                if (resolving) status
-                                else if (headlessHidden) "Loading stream…"
-                                else ""
-                            }
-                            if ((buffering || exhausting) && activeMessage.isEmpty()) {
+                            if ((buffering || exhausting) && activeMessage.isEmpty() && !showStickerLoading) {
                                 Column(
                                     modifier = Modifier.align(Alignment.Center),
                                     horizontalAlignment = Alignment.CenterHorizontally,
@@ -749,17 +870,6 @@ internal fun WatchScreen(
                                         strokeWidth = 2.5.dp,
                                         color = Color.White.copy(alpha = 0.88f),
                                     )
-                                    if (effectiveEmbedStatus.isNotBlank()) {
-                                        Text(
-                                            effectiveEmbedStatus,
-                                            color = Color.White.copy(alpha = 0.9f),
-                                            fontSize = 12.sp,
-                                            modifier = Modifier
-                                                .clip(RoundedCornerShape(50))
-                                                .background(Color.Black.copy(alpha = 0.65f))
-                                                .padding(horizontal = 12.dp, vertical = 4.dp),
-                                        )
-                                    }
                                 }
                             }
                             if (activeMessage.isNotEmpty()) {
@@ -829,7 +939,12 @@ internal fun WatchScreen(
                                             )
                                         }
                                     }
-                                    if (webAudioTracks.isNotEmpty() || media?.url.orEmpty().contains("play4u.org", ignoreCase = true) ||
+                                    if (webAudioTracks.isNotEmpty() ||
+                                        media?.url.orEmpty().contains("play4u.org", ignoreCase = true) ||
+                                        media?.url.orEmpty().contains("7movies", ignoreCase = true) ||
+                                        media?.url.orEmpty().contains("vidqueen", ignoreCase = true) ||
+                                        media?.url.orEmpty().contains("atlantic", ignoreCase = true) ||
+                                        media?.url.orEmpty().contains("vidy", ignoreCase = true) ||
                                         source.alternatives.any { it.effectiveLanguage().isNotBlank() }
                                     ) {
                                         Row(
@@ -920,7 +1035,7 @@ internal fun WatchScreen(
                                 boost = boost,
                                 menuOpen = menu != null || showCastSheet,
                                 error = if (exhausting) "" else message,
-                                status = exhaustionStatus.ifBlank {
+                                status = if (showStickerLoading) "" else exhaustionStatus.ifBlank {
                                     if (resolving) status
                                     else if (source.isTorrent && prepared == null) "Preparing torrent…"
                                     else ""
@@ -944,6 +1059,8 @@ internal fun WatchScreen(
                                 activeSkipSegment = activeSkip,
                                 onSkipIntro = { targetPos -> engine?.seekTo(targetPos) },
                                 showStats = showStats,
+                                suppressCenterLoader = showStickerLoading,
+                                preferredAudioLang = preferredAudioLang,
                                 onZoom = { zoom ->
                                     resize =
                                         if (zoom) AspectRatioFrameLayout.RESIZE_MODE_ZOOM
@@ -1015,7 +1132,6 @@ internal fun WatchScreen(
         }
         }
     }
-    val palette = rememberSynopsisPalette(art, MaterialTheme.colorScheme.background)
     val optionsSource = remember(source, sniffedStream) {
         val upgraded = sniffedStream
         if (upgraded == null) {
@@ -1105,12 +1221,50 @@ internal fun WatchScreen(
             },
             preferredAudioLang = preferredAudioLang,
             onSelectPreferredLanguage = { lang ->
-                preferredAudioLang = lang.ifBlank { DEFAULT_AUDIO_LANGUAGE }
+                val cleanLang = lang.ifBlank { DEFAULT_AUDIO_LANGUAGE }
+                preferredAudioLang = cleanLang
+                if (activeMedia?.type.equals("embed", true)) {
+                    val cmd = WebAudioTrackOption(id = "", label = cleanLang, language = cleanLang, selected = true)
+                    webAudioCommand = SystemClock.elapsedRealtime() to cmd
+                    webAudioTracks = webAudioTracks.map {
+                        it.copy(selected = parseLanguageFromText("${it.language} ${it.label}").equals(cleanLang, ignoreCase = true))
+                    }
+                }
             },
             webAudioTracks = webAudioTracks,
             onSelectWebAudio = { track ->
-                webAudioCommand = SystemClock.elapsedRealtime() to track
+                val cleanLang = track.language.ifBlank { track.label }.ifBlank { DEFAULT_AUDIO_LANGUAGE }
+                preferredAudioLang = cleanLang
                 webAudioTracks = webAudioTracks.map { it.copy(selected = it.id == track.id && it.label == track.label) }
+                if (activeMedia?.type.equals("embed", true)) {
+                    webAudioCommand = SystemClock.elapsedRealtime() to track
+                } else {
+                    val currentEngine = engine
+                    if (playerHasAudioLanguage(currentEngine, cleanLang)) {
+                        currentEngine?.let { applyPreferredAudioTrack(it, cleanLang, forceSelect = true) }
+                    } else {
+                        val altMatch = optionsSource.alternatives.firstOrNull {
+                            !it.type.equals("embed", true) &&
+                                parseLanguageFromText("${it.language} ${it.label}").equals(cleanLang, ignoreCase = true)
+                        }
+                        if (altMatch != null) {
+                            currentEngine?.currentPosition?.takeIf { it > 0L }?.let { pendingSeek = it }
+                            sniffedStream = altMatch.copy(
+                                resumeKey = source.resumeKey,
+                                mediaTitle = source.mediaTitle,
+                                alternatives = optionsSource.alternatives,
+                            )
+                        } else if (source.url.contains("play4u.org", ignoreCase = true)) {
+                            currentEngine?.currentPosition?.takeIf { it > 0L }?.let { pendingSeek = it }
+                            val updatedEmbed = appendPlay4uLanguageParam(source.url, cleanLang, replaceExisting = true)
+                            sniffRejectedKeys = sniffRejectedKeys - (source.url to source.headers) - (updatedEmbed to source.headers)
+                            revealedEmbedUrls = revealedEmbedUrls - source.url - updatedEmbed
+                            sniffedStream = null
+                            menu = null
+                            changeSource(source.copy(url = updatedEmbed))
+                        }
+                    }
+                }
             },
             subtitleOffsetMs = subtitleOffsetMs,
             onSetSubtitleOffset = { off -> subtitleOffsetMs = off },

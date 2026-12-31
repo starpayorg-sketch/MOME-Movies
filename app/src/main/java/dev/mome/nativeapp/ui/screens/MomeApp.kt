@@ -50,6 +50,14 @@ internal val accent = Color.White
 internal val ink = MomeBlack
 private enum class Tab { Home, Search, Downloads, Watchlist, Settings }
 
+private fun Tab.orderIndex(): Int = when (this) {
+    Tab.Home -> 0
+    Tab.Search -> 1
+    Tab.Downloads -> 2
+    Tab.Watchlist -> 3
+    Tab.Settings -> 4
+}
+
 private sealed interface MomeScreenTarget {
     val tier: Int
     data class ProviderDetail(val ref: ProviderContentRef) : MomeScreenTarget { override val tier = 2 }
@@ -352,28 +360,40 @@ fun MomeApp() {
                     val initialTier = initialState.tier
                     when {
                         targetTier > initialTier -> {
-                            (slideInHorizontally(tween(320, easing = MomeMotion.FastOutCubic)) { it / 4 } +
-                                scaleIn(initialScale = 0.95f, animationSpec = tween(320, easing = MomeMotion.FastOutCubic)) +
-                                fadeIn(tween(240)))
+                            (slideInVertically(tween(340, easing = MomeMotion.FastOutCubic)) { it / 7 } +
+                                scaleIn(initialScale = 0.88f, animationSpec = tween(340, easing = MomeMotion.FastOutCubic)) +
+                                fadeIn(tween(240, easing = MomeMotion.FastOutCubic)))
                                 .togetherWith(
-                                    scaleOut(targetScale = 0.94f, animationSpec = tween(260, easing = MomeMotion.FastOutCubic)) +
-                                        fadeOut(tween(180)),
+                                    scaleOut(targetScale = 0.92f, animationSpec = tween(280, easing = MomeMotion.FastOutCubic)) +
+                                        fadeOut(tween(200)),
                                 )
                         }
                         targetTier < initialTier -> {
-                            (scaleIn(initialScale = 0.95f, animationSpec = tween(300, easing = MomeMotion.FastOutCubic)) +
-                                fadeIn(tween(260)))
+                            (scaleIn(initialScale = 0.92f, animationSpec = tween(320, easing = MomeMotion.FastOutCubic)) +
+                                fadeIn(tween(240, easing = MomeMotion.FastOutCubic)))
                                 .togetherWith(
-                                    slideOutHorizontally(tween(280, easing = MomeMotion.FastOutCubic)) { it / 4 } +
-                                        scaleOut(targetScale = 0.90f, animationSpec = tween(280, easing = MomeMotion.FastOutCubic)) +
+                                    slideOutVertically(tween(300, easing = MomeMotion.FastOutCubic)) { it / 6 } +
+                                        scaleOut(targetScale = 0.88f, animationSpec = tween(300, easing = MomeMotion.FastOutCubic)) +
                                         fadeOut(tween(210)),
                                 )
                         }
+                        targetState is MomeScreenTarget.MainTab && initialState is MomeScreenTarget.MainTab -> {
+                            val forward = targetState.tab.orderIndex() >= initialState.tab.orderIndex()
+                            val dir = if (forward) 1 else -1
+                            (slideInHorizontally(tween(280, easing = MomeMotion.FastOutCubic)) { (it / 6) * dir } +
+                                scaleIn(initialScale = 0.96f, animationSpec = tween(280, easing = MomeMotion.FastOutCubic)) +
+                                fadeIn(tween(230, easing = MomeMotion.FastOutCubic)))
+                                .togetherWith(
+                                    slideOutHorizontally(tween(240, easing = MomeMotion.FastOutCubic)) { -(it / 8) * dir } +
+                                        scaleOut(targetScale = 0.96f, animationSpec = tween(220, easing = MomeMotion.FastOutCubic)) +
+                                        fadeOut(tween(180)),
+                                )
+                        }
                         else -> {
-                            (scaleIn(initialScale = 0.97f, animationSpec = tween(240, easing = MomeMotion.FastOutCubic)) +
+                            (scaleIn(initialScale = 0.96f, animationSpec = tween(240, easing = MomeMotion.FastOutCubic)) +
                                 fadeIn(tween(220, easing = MomeMotion.FastOutCubic)))
                                 .togetherWith(
-                                    scaleOut(targetScale = 0.97f, animationSpec = tween(180, easing = MomeMotion.FastOutCubic)) +
+                                    scaleOut(targetScale = 0.96f, animationSpec = tween(180, easing = MomeMotion.FastOutCubic)) +
                                         fadeOut(tween(160)),
                                 )
                         }

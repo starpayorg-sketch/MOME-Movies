@@ -421,7 +421,22 @@ private fun TrackOptions(
         pickedLang: String = "",
         rawFormatLang: String = "",
     ) {
-        if (player == null) return
+        val nextLang = pickedLang.ifBlank { DEFAULT_AUDIO_LANGUAGE }
+        if (player == null) {
+            if (type == C.TRACK_TYPE_AUDIO) {
+                onSelectPreferredLanguage(nextLang)
+                onSelectWebAudio?.invoke(
+                    WebAudioTrackOption(
+                        id = "",
+                        label = nextLang,
+                        language = nextLang,
+                        selected = true,
+                    ),
+                )
+                close()
+            }
+            return
+        }
         val builder = parameters!!
             .buildUpon()
             .clearOverridesOfType(type)
@@ -454,7 +469,7 @@ private fun TrackOptions(
             }
         player.trackSelectionParameters = builder.build()
         if (type == C.TRACK_TYPE_AUDIO) {
-            onSelectPreferredLanguage(pickedLang.ifBlank { DEFAULT_AUDIO_LANGUAGE })
+            onSelectPreferredLanguage(nextLang)
         }
         close()
     }
@@ -486,21 +501,30 @@ private fun TrackOptions(
         }
     }
 
-    if (type == C.TRACK_TYPE_AUDIO && (player == null || groups.isEmpty()) && webAudioTracks.isNotEmpty()) {
-        SectionMiniHeader("Embed player audio")
+    if (type == C.TRACK_TYPE_AUDIO && webAudioTracks.isNotEmpty() &&
+        (player == null || groups.isEmpty() || webAudioTracks.size > 1)
+    ) {
+        SectionMiniHeader(if (player == null) "Embed player audio" else "Available stream languages")
         webAudioTracks.forEach { track ->
+            val trackLang = track.language.ifBlank { track.label }
+            val isPrefSelected = track.selected || (
+                preferredAudioLang.isNotBlank() &&
+                    parseLanguageFromText("$trackLang ${track.label}").equals(preferredAudioLang, ignoreCase = true)
+                )
             Option(
                 label = track.label,
-                selected = track.selected,
+                selected = isPrefSelected,
                 icon = trackIcon,
                 palette = palette,
             ) {
-                onSelectPreferredLanguage(track.language.ifBlank { track.label })
+                onSelectPreferredLanguage(trackLang)
                 onSelectWebAudio?.invoke(track)
                 close()
             }
         }
         if (groups.isEmpty() || player == null) return
+        HorizontalDivider(color = Color.White.copy(alpha = 0.08f), modifier = Modifier.padding(vertical = 6.dp))
+        SectionMiniHeader("Current stream tracks")
     }
 
     if (type == C.TRACK_TYPE_VIDEO && groups.isEmpty() && qualityAlternatives.isNotEmpty()) {

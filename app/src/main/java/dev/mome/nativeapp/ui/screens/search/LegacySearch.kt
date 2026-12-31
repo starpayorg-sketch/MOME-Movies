@@ -52,6 +52,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.foundation.layout.statusBarsPadding
 import coil.compose.AsyncImage
+import dev.mome.nativeapp.DEFAULT_AUDIO_LANGUAGE
 import dev.mome.nativeapp.MomeFastCache
 import dev.mome.nativeapp.Movie
 import dev.mome.nativeapp.NativeProviderManager
@@ -712,7 +713,10 @@ internal fun ProviderContentScreen(
         openPlayer(ProviderWatchRequest(playbackItem, target, manager, groups, effectiveEpisodesByLink,
             metadata?.text("type").orEmpty(), metadata?.text("synopsis").orEmpty(),
             isSaved, onToggleSaved, onRelated,
-            imdbId = resolvedImdb, tmdbId = storyIdentity.tmdbId, year = resolvedYear))
+            imdbId = resolvedImdb.ifBlank { extendedDetails?.imdbId.orEmpty() },
+            tmdbId = storyIdentity.tmdbId.ifBlank { extendedDetails?.tmdbId.orEmpty() },
+            logoUrl = info.text("logo").ifBlank { post.text("logo") }.ifBlank { extendedDetails?.logoUrl.orEmpty() },
+            year = resolvedYear))
     }
 
     downloadTarget?.let { target ->
@@ -944,8 +948,8 @@ internal fun ProviderContentScreen(
             title = resolvedTitle,
             onBack = onBack,
             fallbackArtwork = activeItem.image,
-            logo = info.text("logo").ifBlank { post.text("logo") },
-            imdbId = resolvedImdb,
+            logo = info.text("logo").ifBlank { post.text("logo") }.ifBlank { extendedDetails?.logoUrl.orEmpty() },
+            imdbId = resolvedImdb.ifBlank { extendedDetails?.imdbId.orEmpty() },
             details = details,
             onPlay = heroPlayTarget?.let { target -> { startPlayback(target) } },
             playLabel = "Watch $resolvedTitle",
@@ -1250,6 +1254,7 @@ internal class ProviderWatchRequest(
     val restoreDetails: Boolean = false,
     val imdbId: String = "",
     val tmdbId: String = "",
+    val logoUrl: String = "",
     val year: String = "",
 )
 
@@ -1263,28 +1268,57 @@ internal fun ProviderWatchScreen(request: ProviderWatchRequest, close: () -> Uni
     var groups by remember { mutableStateOf(request.groups) }
     var synopsis by remember { mutableStateOf(request.synopsis) }
     var episodes by remember { mutableStateOf(request.loadedEpisodes) }
-    val effectiveImdb = remember(request, item) {
+    val initialImdb = remember(request, item) {
         request.imdbId.ifBlank { item.post.text("imdbId") }.ifBlank { item.post.text("imdb_id") }
     }
-    val effectiveTmdb = remember(request, item) {
+    val initialTmdb = remember(request, item) {
         request.tmdbId.ifBlank { item.post.text("tmdbId") }.ifBlank { item.post.text("tmdb_id") }
+    }
+    val initialLogo = remember(request, item) {
+        request.logoUrl.ifBlank { item.post.text("logo") }
     }
     val effectiveYear = remember(request, item) {
         request.year.ifBlank { item.post.text("year") }
     }
+    var resolvedImdb by remember(item.link) { mutableStateOf(initialImdb) }
+    var resolvedTmdb by remember(item.link) { mutableStateOf(initialTmdb) }
+    var resolvedLogo by remember(item.link) { mutableStateOf(initialLogo) }
     var exhaustedProviders by remember(selected, retry) { mutableStateOf(setOf(provider.value)) }
     var activeProviderLabel by remember(selected, retry) { mutableStateOf(provider.displayName) }
     val resumeKey = "provider:${provider.source.author}:${provider.value}:${selected.link}"
+    val tryPlay4uFirst = retry == 0
     val cachedSource = remember(selected, retry) {
-        if (retry == 0 && (!request.restoreDetails || selected != request.initial)) {
+        if (!tryPlay4uFirst && (!request.restoreDetails || selected != request.initial)) {
             resolveCachedEpisode(provider, selected, manager)
         } else null
     }
     var source by remember(selected, retry) {
         mutableStateOf(cachedSource ?: Source(selected.title, "", resumeKey = resumeKey, mediaTitle = selected.title))
     }
-    var status by remember(selected, retry) { mutableStateOf(if (cachedSource != null) "" else "Finding streams…") }
+    var status by remember(selected, retry) { mutableStateOf(if (cachedSource != null) "" else "Preparing stream…") }
+    var loadProgress by remember(selected, retry) { mutableFloatStateOf(if (cachedSource != null) 0.85f else 0.12f) }
     var resolving by remember(selected, retry) { mutableStateOf(cachedSource == null) }
+    val choices = remember(groups, episodes, selected.group) {
+        val all = groups.flatMapIndexed { index, group ->
+            group.playableTargets(index, request.type, episodes)
+        }.distinctBy { it.link }
+        if (selected.type == "series" && selected.group.isNotBlank())
+            all.filter { it.group == selected.group }.ifEmpty { all }
+        else all
+    }
+    val parsedSeasonNum = remember(selected.group, selected.title, request.type) {
+        val isSeries = request.type.equals("series", true) || request.type.equals("tv", true) ||
+            request.type.equals("anime", true) || selected.type.equals("series", true)
+        if (!isSeries) null
+        else ProviderFailover.parseSeasonEpisode("${selected.group} ${selected.title}")?.first ?: 1
+    }
+    val parsedEpisodeNum = remember(selected.title, parsedSeasonNum, choices, selected.link) {
+        if (parsedSeasonNum == null) null
+        else extractEpisodeNumber(selected.title)
+            ?: ProviderFailover.parseSeasonEpisode(selected.title)?.second
+            ?: (choices.indexOfFirst { it.link == selected.link }.takeIf { it >= 0 }?.plus(1))
+            ?: 1
+    }
     LaunchedEffect(selected, retry) {
         if (cachedSource != null && retry == 0) {
             resolving = false
@@ -1293,11 +1327,16 @@ internal fun ProviderWatchScreen(request: ProviderWatchRequest, close: () -> Uni
         try {
             var target = selected
             if (request.restoreDetails && selected == request.initial) {
+                loadProgress = 0.10f
                 val refreshed = withTimeoutOrNull(6_000) {
                     try {
                         val info = manager.getMeta(provider, item.link)
                         groups = info.rows("linkList").ifEmpty { info.rows("links") }
                         synopsis = info.text("synopsis").ifBlank { info.text("description") }
+                        val metaLogo = info.text("logo")
+                        if (metaLogo.isNotBlank() && resolvedLogo.isBlank()) resolvedLogo = metaLogo
+                        val metaImdb = info.text("imdbId").ifBlank { info.text("imdb_id") }
+                        if (metaImdb.isNotBlank() && resolvedImdb.isBlank()) resolvedImdb = metaImdb
                         val season = groups.firstOrNull { it.text("title") == selected.group }?.seasonLink().orEmpty()
                         if (season.isNotBlank() && season !in episodes) {
                             episodes = episodes + (season to manager.getEpisodes(provider, season))
@@ -1318,8 +1357,18 @@ internal fun ProviderWatchScreen(request: ProviderWatchRequest, close: () -> Uni
                 manager = manager,
                 title = item.title,
                 year = effectiveYear,
-                imdbId = effectiveImdb,
-                tmdbId = effectiveTmdb,
+                imdbId = resolvedImdb,
+                tmdbId = resolvedTmdb,
+                logoUrl = resolvedLogo,
+                preferPlay4uFirst = tryPlay4uFirst,
+                seasonHint = parsedSeasonNum,
+                episodeHint = parsedEpisodeNum,
+                onProgress = { p -> loadProgress = p },
+                onIdentityResolved = { id ->
+                    if (id.imdbId.isNotBlank()) resolvedImdb = id.imdbId
+                    if (id.tmdbId.isNotBlank()) resolvedTmdb = id.tmdbId
+                    if (id.logoUrl.isNotBlank()) resolvedLogo = id.logoUrl
+                },
             ) { status = it }
             status = ""
         } catch (cancel: CancellationException) {
@@ -1345,14 +1394,6 @@ internal fun ProviderWatchScreen(request: ProviderWatchRequest, close: () -> Uni
             }
         }
     }
-    val choices = remember(groups, episodes, selected.group) {
-        val all = groups.flatMapIndexed { index, group ->
-            group.playableTargets(index, request.type, episodes)
-        }.distinctBy { it.link }
-        if (selected.type == "series" && selected.group.isNotBlank())
-            all.filter { it.group == selected.group }.ifEmpty { all }
-        else all
-    }
     LaunchedEffect(source.url.isNotBlank(), selected, choices) {
         if (source.url.isBlank()) return@LaunchedEffect
         val idx = choices.indexOfFirst { it.link == selected.link }
@@ -1368,24 +1409,15 @@ internal fun ProviderWatchScreen(request: ProviderWatchRequest, close: () -> Uni
         } else emptyList()
         if (directSiblings.size > 1) source.copy(alternatives = directSiblings) else source
     }
-    val parsedSeasonNum = remember(selected.group, selected.title, request.type) {
-        val isSeries = request.type.equals("series", true) || request.type.equals("tv", true) || selected.type.equals("series", true)
-        if (!isSeries) null
-        else Regex("""(?i)\b(?:season|s)\s*0*(\d+)\b""").find("${selected.group} ${selected.title}")
-            ?.groupValues?.getOrNull(1)?.toIntOrNull() ?: 1
-    }
-    val parsedEpisodeNum = remember(selected.title, parsedSeasonNum, choices, selected.link) {
-        if (parsedSeasonNum == null) null
-        else extractEpisodeNumber(selected.title)
-            ?: (choices.indexOfFirst { it.link == selected.link }.takeIf { it >= 0 }?.plus(1))
-            ?: 1
-    }
     WatchScreen(source = resolvedWatchSource, close = close, changeSource = { source = it }, status = status,
         resolving = resolving, retryExtraction = { retry++ }, title = item.title,
         provider = activeProviderLabel, art = item.image, synopsis = synopsis,
         saved = saved, onSave = { request.save(); saved = !saved }, choices = choices,
         current = selected, select = { selected = it },
-        tmdbId = effectiveTmdb,
+        tmdbId = resolvedTmdb,
+        imdbId = resolvedImdb,
+        logoUrl = resolvedLogo,
+        loadProgress = loadProgress,
         seasonNum = parsedSeasonNum,
         episodeNum = parsedEpisodeNum,
         loadRelated = if (choices.size <= 1) suspend {
@@ -1402,8 +1434,8 @@ internal fun ProviderWatchScreen(request: ProviderWatchRequest, close: () -> Uni
                 year = effectiveYear,
                 targetTitle = selected.title,
                 targetType = selected.type.ifBlank { request.type },
-                imdbId = effectiveImdb,
-                tmdbId = effectiveTmdb,
+                imdbId = resolvedImdb,
+                tmdbId = resolvedTmdb,
                 manager = manager,
                 excludeProviders = exhaustedProviders,
                 onStatus = { status = it },
@@ -1450,62 +1482,157 @@ internal suspend fun resolveEpisode(
     year: String = "",
     imdbId: String = "",
     tmdbId: String = "",
+    logoUrl: String = "",
+    preferPlay4uFirst: Boolean = false,
+    seasonHint: Int? = null,
+    episodeHint: Int? = null,
+    onProgress: (Float) -> Unit = {},
+    onIdentityResolved: (ProviderFailover.ResolvedMediaIdentity) -> Unit = {},
     onStatus: (String) -> Unit,
 ): Source {
     val resumeKey = "provider:${provider.source.author}:${provider.value}:${target.link}"
-    target.directMedia?.let { media ->
-        return media.copy(resumeKey = resumeKey, mediaTitle = target.title)
-    }
-    onStatus("Finding streams on ${provider.displayName}…")
-    var failure = "No streams available for this link."
-    val primaryStreams = try {
-        val raw = withTimeoutOrNull(8_500L) {
-            manager.getStreams(provider, target.link, target.type)
-        }.orEmpty()
-        ProviderFailover.toPlayableSources(provider.displayName, raw, target.link)
-    } catch (cancel: CancellationException) {
-        throw cancel
-    } catch (e: Exception) {
-        failure = e.localizedMessage ?: failure
-        emptyList()
-    }
-    android.util.Log.i("MomePlayback", "Primary extractor ${provider.value} returned ${primaryStreams.size} playable candidates")
-    if (primaryStreams.isNotEmpty()) {
-        ProviderFailover.markSuccess(provider)
-        val preferred = primaryStreams.first()
-        return preferred.copy(
-            resumeKey = resumeKey,
-            mediaTitle = target.title,
-            alternatives = primaryStreams,
-        )
+    if (!preferPlay4uFirst) {
+        target.directMedia?.let { media ->
+            return media.copy(resumeKey = resumeKey, mediaTitle = target.title)
+        }
     }
 
-    ProviderFailover.markFailure(provider)
-    for (backup in target.backupLinks.take(2)) {
-        val direct = backup.directMedia
-        if (direct != null && direct.url.isNotBlank()) {
-            return direct.copy(resumeKey = resumeKey, mediaTitle = target.title)
+    var failure = "No streams available for this link."
+    suspend fun fetchProviderStreams(): List<Source> {
+        target.directMedia?.let { direct ->
+            if (direct.url.isNotBlank()) return listOf(direct)
         }
-        val extraStreams = try {
-            val raw = withTimeoutOrNull(7_000L) {
-                manager.getStreams(provider, backup.link, backup.type)
+        val primary = try {
+            val cachedRaw = manager.getStreamsImmediate(provider, target.link)
+            val raw = cachedRaw ?: withTimeoutOrNull(8_500L) {
+                manager.getStreams(provider, target.link, target.type)
             }.orEmpty()
-            ProviderFailover.toPlayableSources(provider.displayName, raw, backup.link)
+            ProviderFailover.toPlayableSources(provider.displayName, raw, target.link)
         } catch (cancel: CancellationException) {
             throw cancel
-        } catch (_: Exception) {
+        } catch (e: Exception) {
+            failure = e.localizedMessage ?: failure
             emptyList()
         }
-        if (extraStreams.isNotEmpty()) {
+        if (primary.isNotEmpty()) {
             ProviderFailover.markSuccess(provider)
-            val preferred = extraStreams.first()
+            return primary
+        }
+        ProviderFailover.markFailure(provider)
+        for (backup in target.backupLinks.take(2)) {
+            val direct = backup.directMedia
+            if (direct != null && direct.url.isNotBlank()) return listOf(direct)
+            val extra = try {
+                val raw = withTimeoutOrNull(7_000L) {
+                    manager.getStreams(provider, backup.link, backup.type)
+                }.orEmpty()
+                ProviderFailover.toPlayableSources(provider.displayName, raw, backup.link)
+            } catch (cancel: CancellationException) {
+                throw cancel
+            } catch (_: Exception) {
+                emptyList()
+            }
+            if (extra.isNotEmpty()) {
+                ProviderFailover.markSuccess(provider)
+                return extra
+            }
+        }
+        return emptyList()
+    }
+
+    if (preferPlay4uFirst) {
+        onProgress(0.16f)
+        onStatus("Matching title & movie sticker…")
+        val (identity, prefetchedProviderStreams) = coroutineScope {
+            val idJob = async {
+                ProviderFailover.resolveImdbAndLogo(
+                    title = title.ifBlank { target.title },
+                    year = year,
+                    type = target.type,
+                    existingImdb = imdbId,
+                    existingTmdb = tmdbId,
+                    existingLogo = logoUrl,
+                )
+            }
+            val streamsJob = async { fetchProviderStreams() }
+            val idRes = idJob.await()
+            onIdentityResolved(idRes)
+            onProgress(0.42f)
+            onStatus("Connecting Play4u primary player…")
+            idRes to streamsJob.await()
+        }
+
+        val parsed = ProviderFailover.parseSeasonEpisode("${target.group} ${target.title}")
+        val isSeriesTitle = seasonHint != null ||
+            parsed != null ||
+            target.type.equals("series", true) ||
+            target.type.equals("tv", true) ||
+            target.type.equals("anime", true)
+        val effSeason = (seasonHint ?: parsed?.first ?: 1).coerceAtLeast(1)
+        val effEpisode = (episodeHint ?: parsed?.second ?: 1).coerceAtLeast(1)
+
+        val play4uSource = ProviderFailover.probePlay4uCandidate(
+            imdbId = identity.imdbId,
+            isSeries = isSeriesTitle,
+            season = effSeason,
+            episode = effEpisode,
+            preferredLang = DEFAULT_AUDIO_LANGUAGE,
+        )
+        val sevenMoviesSources = ProviderFailover.buildSevenMoviesBackupCandidates(
+            tmdbId = identity.tmdbId,
+            isSeries = isSeriesTitle,
+            season = effSeason,
+            episode = effEpisode,
+        )
+        val providerEmbeds = prefetchedProviderStreams.filter { it.type.equals("embed", true) }
+        val providerDirectStreams = prefetchedProviderStreams.filterNot { it.type.equals("embed", true) }
+        val play4uFromProvider = providerEmbeds.filter { it.url.contains("play4u.org", ignoreCase = true) }
+        val nonPlay4uProviderEmbeds = providerEmbeds.filterNot { it.url.contains("play4u.org", ignoreCase = true) }
+
+        val orderedPool = buildList {
+            if (play4uSource != null) {
+                add(play4uSource)
+            } else {
+                addAll(play4uFromProvider)
+            }
+            addAll(nonPlay4uProviderEmbeds)
+            addAll(sevenMoviesSources)
+            addAll(providerDirectStreams)
+        }.distinctBy { it.url to it.headers }
+
+        if (orderedPool.isNotEmpty()) {
+            val winner = orderedPool.first()
+            onProgress(0.74f)
+            onStatus(
+                when {
+                    winner.url.contains("play4u.org", ignoreCase = true) -> "Loading Play4u player…"
+                    winner.type.equals("embed", true) -> "Loading 7Movies player…"
+                    else -> "Using ${provider.displayName} stream…"
+                },
+            )
+            return winner.copy(
+                resumeKey = resumeKey,
+                mediaTitle = target.title,
+                alternatives = orderedPool,
+            )
+        }
+    } else {
+        onProgress(0.25f)
+        onStatus("Finding streams on ${provider.displayName}…")
+        val primaryStreams = fetchProviderStreams()
+        android.util.Log.i("MomePlayback", "Primary extractor ${provider.value} returned ${primaryStreams.size} playable candidates")
+        if (primaryStreams.isNotEmpty()) {
+            onProgress(0.75f)
+            val preferred = primaryStreams.first()
             return preferred.copy(
                 resumeKey = resumeKey,
                 mediaTitle = target.title,
-                alternatives = extraStreams,
+                alternatives = primaryStreams,
             )
         }
     }
+
+    onProgress(0.70f)
     val backupBatch = ProviderFailover.resolveFallbackStreams(
         title = title.ifBlank { target.title },
         year = year,
@@ -1518,6 +1645,7 @@ internal suspend fun resolveEpisode(
         onStatus = onStatus,
     )
     if (backupBatch.sources.isNotEmpty()) {
+        onProgress(0.76f)
         val preferred = backupBatch.sources.first()
         return preferred.copy(
             resumeKey = resumeKey,

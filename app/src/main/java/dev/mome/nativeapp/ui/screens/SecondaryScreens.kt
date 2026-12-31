@@ -1,5 +1,11 @@
 package dev.mome.nativeapp.ui.screens
 
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.scaleIn
+import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.grid.*
@@ -19,24 +25,33 @@ internal fun WatchlistScreen(movies: List<Movie>, providers: List<ProviderConten
     onMovie: (Movie) -> Unit, onProvider: (ProviderContentRef) -> Unit) {
     Column(Modifier.fillMaxSize().background(MaterialTheme.colorScheme.background).statusBarsPadding()) {
         PageHeader("Watchlist")
-        if (movies.isEmpty() && providers.isEmpty()) {
-            LibraryEmptyState(R.drawable.watch_bookmark, "Your watchlist is empty",
-                "Save a movie or show from its details page.", Modifier.fillMaxSize())
-        } else LazyVerticalGrid(GridCells.Adaptive(100.dp), modifier = Modifier.springEdge(),
-            contentPadding = PaddingValues(horizontal = 18.dp, vertical = 8.dp),
-            horizontalArrangement = Arrangement.spacedBy(10.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-            if (movies.isNotEmpty()) {
-                item(span = { GridItemSpan(maxLineSpan) }) { Text("Movies and shows", style = MaterialTheme.typography.titleMedium) }
-                items(movies, key = { "catalog:${it.id}" }) { movie ->
-                    PosterCard(movie.title, movie.poster, Modifier.fillMaxWidth()) { onMovie(movie) }
+        AnimatedContent(
+            targetState = movies.isEmpty() && providers.isEmpty(),
+            transitionSpec = {
+                (scaleIn(initialScale = 0.96f, animationSpec = tween(240, easing = MomeMotion.FastOutCubic)) + fadeIn(tween(200)))
+                    .togetherWith(fadeOut(tween(150)))
+            },
+            label = "watchlistContentState",
+        ) { isEmpty ->
+            if (isEmpty) {
+                LibraryEmptyState(R.drawable.watch_bookmark, "Your watchlist is empty",
+                    "Save a movie or show from its details page.", Modifier.fillMaxSize())
+            } else LazyVerticalGrid(GridCells.Adaptive(100.dp), modifier = Modifier.springEdge(),
+                contentPadding = PaddingValues(horizontal = 18.dp, vertical = 8.dp),
+                horizontalArrangement = Arrangement.spacedBy(10.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                if (movies.isNotEmpty()) {
+                    item(span = { GridItemSpan(maxLineSpan) }) { Text("Movies and shows", style = MaterialTheme.typography.titleMedium) }
+                    items(movies, key = { "catalog:${it.id}" }) { movie ->
+                        PosterCard(movie.title, movie.poster, Modifier.fillMaxWidth().animateItem()) { onMovie(movie) }
+                    }
                 }
-            }
-            if (providers.isNotEmpty()) {
-                item(span = { GridItemSpan(maxLineSpan) }) { Text("From providers", style = MaterialTheme.typography.titleMedium) }
-                items(providers, key = { "provider:${it.provider.value}:${it.link}" }) { ref ->
-                    Column {
-                        PosterCard(ref.title, ref.image, Modifier.fillMaxWidth()) { onProvider(ref) }
-                        Text(ref.provider.displayName, style = MaterialTheme.typography.labelMedium, color = MomeMuted)
+                if (providers.isNotEmpty()) {
+                    item(span = { GridItemSpan(maxLineSpan) }) { Text("From providers", style = MaterialTheme.typography.titleMedium) }
+                    items(providers, key = { "provider:${it.provider.value}:${it.link}" }) { ref ->
+                        Column(Modifier.animateItem()) {
+                            PosterCard(ref.title, ref.image, Modifier.fillMaxWidth()) { onProvider(ref) }
+                            Text(ref.provider.displayName, style = MaterialTheme.typography.labelMedium, color = MomeMuted)
+                        }
                     }
                 }
             }
@@ -50,7 +65,7 @@ internal fun MovieGrid(movies: List<Movie>, onSelect: (Movie) -> Unit) {
         contentPadding = PaddingValues(18.dp), horizontalArrangement = Arrangement.spacedBy(10.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp)) {
         items(movies, key = { it.id }) { movie ->
-            Column {
+            Column(Modifier.animateItem()) {
                 PosterCard(movie.title, movie.poster, Modifier.fillMaxWidth()) { onSelect(movie) }
                 if (movie.rating.isNotBlank()) {
                     Row(

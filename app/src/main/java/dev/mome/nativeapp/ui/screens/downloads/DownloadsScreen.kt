@@ -4,6 +4,15 @@ import android.media.MediaMetadataRetriever
 import android.net.Uri
 import android.widget.Toast
 import androidx.activity.compose.BackHandler
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.scaleIn
+import androidx.compose.animation.scaleOut
+import androidx.compose.animation.slideInHorizontally
+import androidx.compose.animation.slideOutHorizontally
+import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.*
@@ -59,38 +68,64 @@ internal fun NativeDownloadsScreen() {
         archiveSummary = repository.inspectZipVideos(target.localPath)
     }
     BackHandler(showLocal) { showLocal = false }
-    Column(Modifier.fillMaxSize().statusBarsPadding()) {
-        if (showLocal) {
-            PageHeader("Local videos", back = { showLocal = false })
-            LocalLibrary()
-        } else {
-            PageHeader("Downloads") {
-                TextButton(onClick = { showLocal = true }) { Text("Local videos") }
-            }
-            if (downloads.isEmpty()) {
-                LibraryEmptyState(
-                    R.drawable.ic_download, "No downloads yet",
-                    "Download a video from the player or an episode list.", Modifier.fillMaxSize(),
-                )
+    AnimatedContent(
+        targetState = showLocal,
+        transitionSpec = {
+            if (targetState) {
+                (slideInHorizontally(tween(300, easing = MomeMotion.FastOutCubic)) { it / 4 } +
+                    scaleIn(initialScale = 0.95f, animationSpec = tween(300, easing = MomeMotion.FastOutCubic)) +
+                    fadeIn(tween(220)))
+                    .togetherWith(
+                        scaleOut(targetScale = 0.95f, animationSpec = tween(220, easing = MomeMotion.FastOutCubic)) +
+                            fadeOut(tween(180)),
+                    )
             } else {
-                val (completed, transfers) = downloads.partition { it.status == NativeDownloadStatus.COMPLETED }
-                LazyColumn(
-                    Modifier.springEdge().fillMaxSize(),
-                    contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 4.dp, bottom = 18.dp),
-                    verticalArrangement = Arrangement.spacedBy(10.dp),
-                ) {
-                    for ((heading, records) in listOf("Transfers" to transfers, "Downloaded videos" to completed)) {
-                        if (records.isEmpty()) continue
-                        item(key = heading) {
-                            Text(heading, Modifier.padding(top = 6.dp), style = MaterialTheme.typography.titleMedium)
-                        }
-                        items(records, key = { it.id }) { record ->
-                            DownloadCard(record, repository) {
-                                val file = File(record.localPath)
-                                when {
-                                    !file.isFile -> missingVideo = true
-                                    file.extension.equals("zip", true) -> inspectingArchive = record
-                                    else -> playing = record
+                (scaleIn(initialScale = 0.95f, animationSpec = tween(280, easing = MomeMotion.FastOutCubic)) +
+                    fadeIn(tween(220)))
+                    .togetherWith(
+                        slideOutHorizontally(tween(260, easing = MomeMotion.FastOutCubic)) { it / 4 } +
+                            scaleOut(targetScale = 0.92f, animationSpec = tween(260, easing = MomeMotion.FastOutCubic)) +
+                            fadeOut(tween(190)),
+                    )
+            }
+        },
+        label = "downloadsLocalToggle",
+    ) { showingLocal ->
+        Column(Modifier.fillMaxSize().statusBarsPadding()) {
+            if (showingLocal) {
+                PageHeader("Local videos", back = { showLocal = false })
+                LocalLibrary()
+            } else {
+                PageHeader("Downloads") {
+                    TextButton(onClick = { showLocal = true }) { Text("Local videos") }
+                }
+                if (downloads.isEmpty()) {
+                    LibraryEmptyState(
+                        R.drawable.ic_download, "No downloads yet",
+                        "Download a video from the player or an episode list.", Modifier.fillMaxSize(),
+                    )
+                } else {
+                    val (completed, transfers) = downloads.partition { it.status == NativeDownloadStatus.COMPLETED }
+                    LazyColumn(
+                        Modifier.springEdge().fillMaxSize(),
+                        contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 4.dp, bottom = 18.dp),
+                        verticalArrangement = Arrangement.spacedBy(10.dp),
+                    ) {
+                        for ((heading, records) in listOf("Transfers" to transfers, "Downloaded videos" to completed)) {
+                            if (records.isEmpty()) continue
+                            item(key = heading) {
+                                Text(heading, Modifier.padding(top = 6.dp), style = MaterialTheme.typography.titleMedium)
+                            }
+                            items(records, key = { it.id }) { record ->
+                                Box(Modifier.animateItem()) {
+                                    DownloadCard(record, repository) {
+                                        val file = File(record.localPath)
+                                        when {
+                                            !file.isFile -> missingVideo = true
+                                            file.extension.equals("zip", true) -> inspectingArchive = record
+                                            else -> playing = record
+                                        }
+                                    }
                                 }
                             }
                         }

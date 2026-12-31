@@ -449,7 +449,7 @@ internal object EmbedAdShield {
                 if (finalCookie.isNotBlank()) finalHeaders["Cookie"] = finalCookie
 
                 if (kindHint == "hls" || contentType.contains("mpegurl") || contentType.contains("x-mpegurl")) {
-                    val text = readPrefixUtf8(body.byteStream(), 32 * 1024)
+                    val text = readPrefixUtf8(body.byteStream(), 128 * 1024)
                     if (!text.trimStart().startsWith("#EXTM3U")) return@use null
                     val lines = text.lineSequence().map { it.trim() }.toList()
                     val isMaster = lines.any { it.startsWith("#EXT-X-STREAM-INF") }
@@ -1111,36 +1111,43 @@ internal object EmbedAdShield {
     try {
       var list = (hls && (hls.audioTracks || hls.allAudioTracks)) || [];
       var active = hls && typeof hls.audioTrack === 'number' ? hls.audioTrack : -1;
+      var playItem = (window.__PA_PLAY__ && (window.__PA_PLAY__.item || (window.__PA_PLAY__.streams && window.__PA_PLAY__.streams[0]))) || null;
+      var langs = playItem && Array.isArray(playItem.languages) ? playItem.languages : [];
+      var pref = String(window.__PA_PREF_LANG__ || 'hi').toLowerCase();
+      var mapped = [];
+      var seen = {};
       if (list && list.length) {
-        var mapped = [];
         for (var i = 0; i < list.length; i++) {
           var tr = list[i] || {};
+          var lc = String(tr.lang || tr.language || '').toLowerCase();
+          var ln = String(tr.name || tr.label || '');
+          var key = (lc || ln.toLowerCase());
+          if (key) seen[key] = 1;
           mapped.push({
             id: String(i),
             lang: String(tr.lang || tr.language || ''),
-            name: String(tr.name || tr.label || ''),
+            name: ln,
             selected: i === active
           });
         }
-        emitBridge({ webAudioTracks: mapped });
-        return;
       }
-      var playItem = (window.__PA_PLAY__ && (window.__PA_PLAY__.item || (window.__PA_PLAY__.streams && window.__PA_PLAY__.streams[0]))) || null;
-      var langs = playItem && Array.isArray(playItem.languages) ? playItem.languages : [];
       if (langs.length) {
-        var pref = String(window.__PA_PREF_LANG__ || 'hi').toLowerCase();
-        var fallback = [];
         for (var j = 0; j < langs.length; j++) {
           var lg = langs[j] || {};
           var code = String(lg.code || '').toLowerCase();
-          fallback.push({
-            id: String(j),
+          var name = String(lg.name || code);
+          if (seen[code] || seen[name.toLowerCase()]) continue;
+          seen[code || name.toLowerCase()] = 1;
+          mapped.push({
+            id: 'pa_' + j,
             lang: code,
-            name: String(lg.name || code),
-            selected: code === pref
+            name: name,
+            selected: !mapped.length && code === pref
           });
         }
-        emitBridge({ webAudioTracks: fallback });
+      }
+      if (mapped.length) {
+        emitBridge({ webAudioTracks: mapped });
       }
     } catch (_) {}
   }
@@ -1150,24 +1157,36 @@ internal object EmbedAdShield {
       var hls = window.__sadifyActiveHls;
       var lowHint = String(langHint || '').toLowerCase().trim();
       var wantCodes = [];
-      if (lowHint.indexOf('hindi') >= 0 || lowHint === 'hi' || lowHint === 'hin') wantCodes = ['hi','hin','hindi'];
+      if (lowHint.indexOf('hindi') >= 0 || lowHint.indexOf('urdu') >= 0 || lowHint === 'hi' || lowHint === 'hin' || lowHint === 'ur' || lowHint === 'urd') wantCodes = ['hi','hin','ur','urd','hindi','urdu'];
       else if (lowHint.indexOf('english') >= 0 || lowHint === 'en' || lowHint === 'eng') wantCodes = ['en','eng','english'];
       else if (lowHint.indexOf('tamil') >= 0 || lowHint === 'ta' || lowHint === 'tam') wantCodes = ['ta','tam','tamil'];
       else if (lowHint.indexOf('telugu') >= 0 || lowHint === 'te' || lowHint === 'tel') wantCodes = ['te','tel','telugu'];
+      else if (lowHint.indexOf('malayalam') >= 0 || lowHint === 'ml' || lowHint === 'mal') wantCodes = ['ml','mal','malayalam'];
+      else if (lowHint.indexOf('kannada') >= 0 || lowHint === 'kn' || lowHint === 'kan') wantCodes = ['kn','kan','kannada'];
+      else if (lowHint.indexOf('bengali') >= 0 || lowHint === 'bn' || lowHint === 'ben') wantCodes = ['bn','ben','bengali'];
+      else if (lowHint.indexOf('marathi') >= 0 || lowHint === 'mr' || lowHint === 'mar') wantCodes = ['mr','mar','marathi'];
+      else if (lowHint.indexOf('punjabi') >= 0 || lowHint === 'pa' || lowHint === 'pan') wantCodes = ['pa','pan','punjabi'];
+      else if (lowHint.indexOf('korean') >= 0 || lowHint === 'ko' || lowHint === 'kor') wantCodes = ['ko','kor','korean'];
+      else if (lowHint.indexOf('japanese') >= 0 || lowHint === 'ja' || lowHint === 'jpn') wantCodes = ['ja','jpn','japanese'];
+      else if (lowHint.indexOf('chinese') >= 0 || lowHint === 'zh' || lowHint === 'chi' || lowHint === 'zho') wantCodes = ['zh','chi','zho','cmn','chinese'];
+      else if (lowHint.indexOf('thai') >= 0 || lowHint === 'th' || lowHint === 'tha') wantCodes = ['th','tha','thai'];
       else if (lowHint) wantCodes = [lowHint];
 
       if (hls && hls.audioTracks && hls.audioTracks.length) {
         var tracks = hls.audioTracks;
         var chosenIdx = -1;
         var numId = Number(trackId);
-        if (Number.isFinite(numId) && numId >= 0 && numId < tracks.length) chosenIdx = numId;
+        if (String(trackId || '').indexOf('pa_') !== 0 && Number.isFinite(numId) && numId >= 0 && numId < tracks.length) {
+          chosenIdx = numId;
+        }
         if (wantCodes.length) {
           for (var i = 0; i < tracks.length; i++) {
-            var c = String(tracks[i].lang || tracks[i].name || '').toLowerCase();
+            var c = (String(tracks[i].lang || '') + ' ' + String(tracks[i].name || '')).toLowerCase();
+            var matched = false;
             for (var w = 0; w < wantCodes.length; w++) {
-              if (c === wantCodes[w] || c.indexOf(wantCodes[w]) >= 0) { chosenIdx = i; break; }
+              if (c.trim() === wantCodes[w] || c.indexOf(wantCodes[w]) >= 0) { matched = true; break; }
             }
-            if (chosenIdx >= 0 && chosenIdx === i) break;
+            if (matched) { chosenIdx = i; break; }
           }
         }
         if (chosenIdx >= 0) {

@@ -37,6 +37,7 @@ import dev.mome.nativeapp.SourceSubtitle
 import dev.mome.nativeapp.WebAudioTrackOption
 import dev.mome.nativeapp.appendPlay4uLanguageParam
 import dev.mome.nativeapp.languageToIsoCodes
+import dev.mome.nativeapp.parseLanguageFromText
 import androidx.compose.runtime.*
 import androidx.compose.ui.graphics.Color
 import kotlinx.coroutines.CoroutineScope
@@ -192,16 +193,7 @@ internal fun NativeStreamPlayer(
     LaunchedEffect(player, preferredAudioLanguage) {
         if (externalPlayer != null) return@LaunchedEffect
         val wantLang = preferredAudioLanguage.ifBlank { DEFAULT_AUDIO_LANGUAGE }
-        val isoCodes = languageToIsoCodes(wantLang)
-        if (isoCodes.isNotEmpty()) {
-            val currentOverrides = player.trackSelectionParameters.overrides
-            val hasAudioOverride = currentOverrides.values.any { it.type == C.TRACK_TYPE_AUDIO }
-            if (!hasAudioOverride) {
-                player.trackSelectionParameters = player.trackSelectionParameters.buildUpon()
-                    .setPreferredAudioLanguages(*isoCodes.toTypedArray())
-                    .build()
-            }
-        }
+        applyPreferredAudioTrack(player, wantLang, forceSelect = true)
     }
 
     var appliedSubtitleOffsetMs by remember(player, url, subtitleTracks) { mutableLongStateOf(0L) }
@@ -234,6 +226,13 @@ internal fun NativeStreamPlayer(
 
             override fun onIsPlayingChanged(isPlaying: Boolean) {
                 currentOnPlayingChanged.value(isPlaying)
+            }
+
+            override fun onTracksChanged(tracks: androidx.media3.common.Tracks) {
+                if (externalPlayer == null) {
+                    val wantLang = preferredAudioLanguage.ifBlank { DEFAULT_AUDIO_LANGUAGE }
+                    applyPreferredAudioTrack(player, wantLang, forceSelect = false)
+                }
             }
 
             override fun onAudioSessionIdChanged(newSessionId: Int) {
@@ -332,6 +331,7 @@ internal fun NativeEmbedPlayer(
     onStreamExtracted: (Source) -> Unit = {},
     onWebAudioTracksChanged: (List<WebAudioTrackOption>) -> Unit = {},
     onSkipSegmentsExtracted: (List<SkipSegment>) -> Unit = {},
+    onEmbedNeedsInteractiveUi: () -> Unit = {},
     onError: (String) -> Unit = {},
 ) {
     val activity = LocalActivity.current as? ComponentActivity
@@ -341,14 +341,16 @@ internal fun NativeEmbedPlayer(
     val latestExtracted = rememberUpdatedState(onStreamExtracted)
     val latestWebAudio = rememberUpdatedState(onWebAudioTracksChanged)
     val latestSkipExtracted = rememberUpdatedState(onSkipSegmentsExtracted)
+    val latestInteractiveUi = rememberUpdatedState(onEmbedNeedsInteractiveUi)
     val latestSniffEnabled = rememberUpdatedState(enableStreamSniff)
-    val effectiveUrl = remember(url, preferredAudioLanguage) {
+    val effectiveUrl = remember(url) {
         appendPlay4uLanguageParam(url, preferredAudioLanguage)
     }
     val normalizedHeaders = remember(headers) { headers.toMap() }
     val primaryHost = remember(effectiveUrl) { runCatching { Uri.parse(effectiveUrl).host.orEmpty().lowercase() }.getOrDefault("") }
     var webViewRef by remember { mutableStateOf<WebView?>(null) }
     val activeEmbedUrlRef = remember { AtomicReference(effectiveUrl) }
+    val pendingChallengeHttpStatus = remember { AtomicInteger(0) }
     val scriptHandlerRef = remember { AtomicReference<ScriptHandler?>(null) }
     val sniffedMasterLock = remember { AtomicBoolean(false) }
     val sniffedFallbackLock = remember { AtomicBoolean(false) }
@@ -600,22 +602,38 @@ internal fun NativeEmbedPlayer(
                     }
 
                     override fun onPageStarted(view: WebView?, pageUrl: String?, favicon: Bitmap?) {
+                        pendingChallengeHttpStatus.set(0)
                         latestLoading.value(true)
                     }
 
                     override fun onPageCommitVisible(view: WebView?, pageUrl: String?) {
-                        latestLoading.value(false)
+                        if (pendingChallengeHttpStatus.get() == 0) {
+                            latestLoading.value(false)
+                        }
                         EmbedAdShield.injectFallback(view)
                     }
 
                     override fun onPageFinished(view: WebView?, pageUrl: String?) {
-                        latestLoading.value(false)
                         EmbedAdShield.injectFallback(view)
                         view?.evaluateJavascript(
-                            "(function(){try{var t=(document.title||'').toLowerCase();var b=(document.body&&document.body.innerText||'').trim();if(b.length<450&&/(404\\s*(?:error|not\\s*found)|file\\s*(?:was|has\\s*been)\\s*deleted|video\\s*(?:not\\s*found|unavailable)|media\\s*(?:not\\s*found|unavailable)|no\\s*playable|this\\s*video\\s*cannot\\s*be\\s*played)/i.test(t+' '+b))return 'DEAD';}catch(e){}return 'OK';})()",
+                            "(function(){try{var h=document.documentElement?document.documentElement.innerHTML:'';var t=(document.title||'').toLowerCase();var b=(document.body&&document.body.innerText||'').trim();if(/just a moment|checking your browser|verify you are human/i.test(t+' '+b)||/challenges\\.cloudflare\\.com|cf-turnstile|cf-challenge|challenge-form/i.test(h))return 'CHALLENGE';if(b.length<450&&/(404\\s*(?:error|not\\s*found)|403\\s*forbidden|nginx|file\\s*(?:was|has\\s*been)\\s*deleted|video\\s*(?:not\\s*found|unavailable)|media\\s*(?:not\\s*found|unavailable)|no\\s*playable|this\\s*video\\s*cannot\\s*be\\s*played)/i.test(t+' '+b))return 'DEAD';}catch(e){}return 'OK';})()",
                         ) { result ->
-                            if (result?.contains("DEAD") == true) {
-                                latestError.value("Embed media unavailable")
+                            when {
+                                result?.contains("CHALLENGE") == true -> {
+                                    // Cloudflare / Turnstile gate requires visible WebView interaction instead of dying at 1dp
+                                    latestLoading.value(false)
+                                    latestInteractiveUi.value()
+                                }
+                                result?.contains("DEAD") == true -> {
+                                    latestLoading.value(false)
+                                    latestError.value("Embed media unavailable")
+                                }
+                                pendingChallengeHttpStatus.get() != 0 -> {
+                                    pendingChallengeHttpStatus.set(0)
+                                    latestLoading.value(false)
+                                    latestInteractiveUi.value()
+                                }
+                                else -> latestLoading.value(false)
                             }
                         }
                     }
@@ -640,8 +658,13 @@ internal fun NativeEmbedPlayer(
                     ) {
                         val status = errorResponse?.statusCode ?: 0
                         if (request?.isForMainFrame == true && status >= 400) {
-                            latestLoading.value(false)
-                            latestError.value("Embed returned HTTP $status")
+                            // HTTP 403/503 is often Cloudflare Turnstile/JS challenge; let onPageFinished inspect DOM before failing
+                            if (status == 403 || status == 503) {
+                                pendingChallengeHttpStatus.set(status)
+                            } else {
+                                latestLoading.value(false)
+                                latestError.value("Embed returned HTTP $status")
+                            }
                         }
                     }
                 }
@@ -710,4 +733,63 @@ private fun PlayerView.applySubtitleStyle(sizeSp: Float, opacity: Float, bottomP
             ),
         )
     }
+}
+
+private fun formatMatchesLanguage(format: androidx.media3.common.Format, wantLang: String): Boolean {
+    val isoCodes = languageToIsoCodes(wantLang).map { it.lowercase() }.toSet()
+    val rawCode = format.language.orEmpty().trim().lowercase()
+    val baseCode = rawCode.substringBefore('-').substringBefore('_')
+    if (rawCode.isNotBlank() && rawCode != "und" && (rawCode in isoCodes || baseCode in isoCodes)) {
+        return true
+    }
+    val parsed = parseLanguageFromText("${format.language.orEmpty()} ${format.label.orEmpty()}")
+    return parsed.isNotBlank() && (
+        parsed.equals(wantLang, ignoreCase = true) ||
+            wantLang.contains(parsed, ignoreCase = true) ||
+            parsed.contains(wantLang, ignoreCase = true)
+        )
+}
+
+internal fun playerHasAudioLanguage(player: Player?, wantLang: String): Boolean {
+    val active = player ?: return false
+    val cleanWant = wantLang.trim()
+    if (cleanWant.isBlank()) return false
+    return active.currentTracks.groups.any { group ->
+        group.type == C.TRACK_TYPE_AUDIO &&
+            group.isSupported &&
+            (0 until group.length).any { idx ->
+                group.isTrackSupported(idx) && formatMatchesLanguage(group.getTrackFormat(idx), cleanWant)
+            }
+    }
+}
+
+internal fun applyPreferredAudioTrack(player: Player, wantLang: String, forceSelect: Boolean): Boolean {
+    val cleanWant = wantLang.trim().ifBlank { DEFAULT_AUDIO_LANGUAGE }
+    val currentParams = player.trackSelectionParameters
+    val hasManualAudioOverride = currentParams.overrides.values.any { it.type == C.TRACK_TYPE_AUDIO }
+    if (hasManualAudioOverride && !forceSelect) return true
+
+    val isoCodes = languageToIsoCodes(cleanWant)
+    val builder = currentParams.buildUpon()
+    if (forceSelect) {
+        builder.clearOverridesOfType(C.TRACK_TYPE_AUDIO)
+    }
+    if (isoCodes.isNotEmpty()) {
+        builder.setPreferredAudioLanguages(*isoCodes.toTypedArray())
+    }
+
+    var matched = false
+    for (group in player.currentTracks.groups) {
+        if (group.type != C.TRACK_TYPE_AUDIO || !group.isSupported) continue
+        for (i in 0 until group.length) {
+            if (!group.isTrackSupported(i)) continue
+            if (formatMatchesLanguage(group.getTrackFormat(i), cleanWant)) {
+                builder.addOverride(androidx.media3.common.TrackSelectionOverride(group.mediaTrackGroup, i))
+                matched = true
+                break
+            }
+        }
+    }
+    player.trackSelectionParameters = builder.build()
+    return matched
 }

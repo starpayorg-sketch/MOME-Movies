@@ -350,6 +350,7 @@ import dev.mome.nativeapp.Source
                     related = onProviderSelect,
                     imdbId = storyIdentity.imdbId.ifBlank { meta.text("imdbId") }.ifBlank { extendedDetails?.imdbId.orEmpty() },
                     tmdbId = storyIdentity.tmdbId.ifBlank { meta.text("tmdbId") }.ifBlank { extendedDetails?.tmdbId.orEmpty() },
+                    logoUrl = titleLogo?.takeIf { it.isNotBlank() } ?: meta.text("logo").ifBlank { extendedDetails?.logoUrl.orEmpty() },
                     year = movie.year,
                 ),
             )
