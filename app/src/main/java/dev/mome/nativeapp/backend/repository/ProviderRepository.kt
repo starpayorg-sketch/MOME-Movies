@@ -509,7 +509,7 @@ class NativeProviderRepository(context: Context) {
         if (isLoopbackDevHost(uri.host)) {
             val portPart = if (uri.port > 0) ":${uri.port}" else ""
             val cleanPath = uri.path.trimEnd('/')
-            return ProviderSource("local-dev", "${uri.scheme.lowercase()}://${uri.host}$portPart$cleanPath")
+            return ProviderSource("local-dev", "${uri.protocol.lowercase()}://${uri.host}$portPart$cleanPath")
         }
         val segments = uri.path.split('/').filter(String::isNotBlank)
         val parsed = when (uri.host.lowercase()) {
