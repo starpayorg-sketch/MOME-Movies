@@ -28,11 +28,14 @@ import androidx.lifecycle.LifecycleEventObserver
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.webkit.ScriptHandler
+import dev.mome.nativeapp.DEFAULT_AUDIO_LANGUAGE
 import dev.mome.nativeapp.R
 import dev.mome.nativeapp.SkipAndSubtitleHelper
 import dev.mome.nativeapp.SkipSegment
 import dev.mome.nativeapp.Source
 import dev.mome.nativeapp.SourceSubtitle
+import dev.mome.nativeapp.WebAudioTrackOption
+import dev.mome.nativeapp.appendPlay4uLanguageParam
 import dev.mome.nativeapp.languageToIsoCodes
 import androidx.compose.runtime.*
 import androidx.compose.ui.graphics.Color
@@ -42,9 +45,8 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
-import kotlin.coroutines.resume
+import androidx.media3.exoplayer.trackselection.DefaultTrackSelector
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.remember
@@ -152,17 +154,26 @@ internal fun NativeStreamPlayer(
         val renderersFactory = DefaultRenderersFactory(context)
             .setExtensionRendererMode(DefaultRenderersFactory.EXTENSION_RENDERER_MODE_ON)
             .setEnableDecoderFallback(true)
+        val trackSelector = DefaultTrackSelector(context).apply {
+            val langForBoot = preferredAudioLanguage.ifBlank { DEFAULT_AUDIO_LANGUAGE }
+            val isoCodes = languageToIsoCodes(langForBoot)
+            parameters = buildUponParameters()
+                .setAllowAudioMixedMimeTypeAdaptiveness(true)
+                .setAllowAudioMixedSampleRateAdaptiveness(true)
+                .setAllowAudioMixedChannelCountAdaptiveness(true)
+                .apply {
+                    if (isoCodes.isNotEmpty()) {
+                        setPreferredAudioLanguages(*isoCodes.toTypedArray())
+                    }
+                }
+                .build()
+        }
         ExoPlayer.Builder(context, renderersFactory)
+            .setTrackSelector(trackSelector)
             .setMediaSourceFactory(mediaSourceFactory)
             .setLoadControl(loadControl)
             .build()
             .apply {
-                val isoCodes = if (preferredAudioLanguage.isNotBlank()) languageToIsoCodes(preferredAudioLanguage) else emptyList()
-                if (isoCodes.isNotEmpty()) {
-                    trackSelectionParameters = trackSelectionParameters.buildUpon()
-                        .setPreferredAudioLanguages(*isoCodes.toTypedArray())
-                        .build()
-                }
                 setAudioAttributes(
                     AudioAttributes.Builder()
                         .setUsage(C.USAGE_MEDIA)
@@ -176,6 +187,21 @@ internal fun NativeStreamPlayer(
                 playWhenReady = true
                 prepare()
             }
+    }
+
+    LaunchedEffect(player, preferredAudioLanguage) {
+        if (externalPlayer != null) return@LaunchedEffect
+        val wantLang = preferredAudioLanguage.ifBlank { DEFAULT_AUDIO_LANGUAGE }
+        val isoCodes = languageToIsoCodes(wantLang)
+        if (isoCodes.isNotEmpty()) {
+            val currentOverrides = player.trackSelectionParameters.overrides
+            val hasAudioOverride = currentOverrides.values.any { it.type == C.TRACK_TYPE_AUDIO }
+            if (!hasAudioOverride) {
+                player.trackSelectionParameters = player.trackSelectionParameters.buildUpon()
+                    .setPreferredAudioLanguages(*isoCodes.toTypedArray())
+                    .build()
+            }
+        }
     }
 
     var appliedSubtitleOffsetMs by remember(player, url, subtitleTracks) { mutableLongStateOf(0L) }
@@ -299,9 +325,12 @@ internal fun NativeEmbedPlayer(
     headers: Map<String, String> = emptyMap(),
     modifier: Modifier = Modifier,
     enableStreamSniff: Boolean = true,
+    preferredAudioLanguage: String = DEFAULT_AUDIO_LANGUAGE,
+    webAudioRequest: Pair<Long, WebAudioTrackOption>? = null,
     onLoadingChanged: (Boolean) -> Unit = {},
     onFullscreenToggle: (Boolean) -> Unit = {},
     onStreamExtracted: (Source) -> Unit = {},
+    onWebAudioTracksChanged: (List<WebAudioTrackOption>) -> Unit = {},
     onSkipSegmentsExtracted: (List<SkipSegment>) -> Unit = {},
     onError: (String) -> Unit = {},
 ) {
@@ -310,18 +339,51 @@ internal fun NativeEmbedPlayer(
     val latestFullscreen = rememberUpdatedState(onFullscreenToggle)
     val latestError = rememberUpdatedState(onError)
     val latestExtracted = rememberUpdatedState(onStreamExtracted)
+    val latestWebAudio = rememberUpdatedState(onWebAudioTracksChanged)
     val latestSkipExtracted = rememberUpdatedState(onSkipSegmentsExtracted)
     val latestSniffEnabled = rememberUpdatedState(enableStreamSniff)
+    val effectiveUrl = remember(url, preferredAudioLanguage) {
+        appendPlay4uLanguageParam(url, preferredAudioLanguage)
+    }
     val normalizedHeaders = remember(headers) { headers.toMap() }
-    val primaryHost = remember(url) { runCatching { Uri.parse(url).host.orEmpty().lowercase() }.getOrDefault("") }
+    val primaryHost = remember(effectiveUrl) { runCatching { Uri.parse(effectiveUrl).host.orEmpty().lowercase() }.getOrDefault("") }
     var webViewRef by remember { mutableStateOf<WebView?>(null) }
-    val activeEmbedUrlRef = remember { AtomicReference(url) }
+    val activeEmbedUrlRef = remember { AtomicReference(effectiveUrl) }
     val scriptHandlerRef = remember { AtomicReference<ScriptHandler?>(null) }
-    val sniffedForEmbed = remember { AtomicBoolean(false) }
+    val sniffedMasterLock = remember { AtomicBoolean(false) }
+    val sniffedFallbackLock = remember { AtomicBoolean(false) }
     val attemptedCandidates = remember { Collections.synchronizedSet(mutableSetOf<String>()) }
     val attemptedBridgePayloads = remember { Collections.synchronizedSet(mutableSetOf<String>()) }
     val probeCount = remember { AtomicInteger(0) }
     val sniffScope = remember { CoroutineScope(SupervisorJob() + Dispatchers.IO) }
+
+    LaunchedEffect(webAudioRequest, webViewRef) {
+        val req = webAudioRequest ?: return@LaunchedEffect
+        val wv = webViewRef ?: return@LaunchedEffect
+        val opt = req.second
+        val safeId = org.json.JSONObject.quote(opt.id)
+        val safeLang = org.json.JSONObject.quote(opt.language.ifBlank { opt.label })
+        wv.evaluateJavascript("window.__sadifySetAudio ? window.__sadifySetAudio($safeId, $safeLang) : 'NONE'") { result ->
+            val cleaned = result?.trim('"').orEmpty()
+            if (cleaned.startsWith("RELOAD:")) {
+                val langCode = cleaned.removePrefix("RELOAD:").trim()
+                if (langCode.isNotBlank()) {
+                    val currentU = activeEmbedUrlRef.get()
+                    val rebuilt = runCatching {
+                        val u = Uri.parse(currentU).buildUpon().clearQuery()
+                        Uri.parse(currentU).queryParameterNames
+                            .filterNot { it == "lang" }
+                            .forEach { k -> u.appendQueryParameter(k, Uri.parse(currentU).getQueryParameter(k)) }
+                        u.appendQueryParameter("lang", langCode).build().toString()
+                    }.getOrDefault(currentU)
+                    if (rebuilt.isNotBlank() && rebuilt != currentU) {
+                        activeEmbedUrlRef.set(rebuilt)
+                        if (normalizedHeaders.isNotEmpty()) wv.loadUrl(rebuilt, normalizedHeaders) else wv.loadUrl(rebuilt)
+                    }
+                }
+            }
+        }
+    }
 
     val streamBridge = remember {
         object {
@@ -329,6 +391,14 @@ internal fun NativeEmbedPlayer(
             fun post(payloadJson: String) {
                 if (payloadJson.isBlank() || payloadJson.length > 200_000) return
                 val currentEmbed = activeEmbedUrlRef.get()
+                val webTracks = EmbedAdShield.parseWebAudioTracks(payloadJson)
+                if (webTracks.isNotEmpty()) {
+                    sniffScope.launch(Dispatchers.Main) {
+                        if (activeEmbedUrlRef.get() == currentEmbed) {
+                            latestWebAudio.value(webTracks)
+                        }
+                    }
+                }
                 val dedupKey = "${payloadJson.take(180)}:${payloadJson.length}"
                 if (!attemptedBridgePayloads.add(dedupKey)) return
                 sniffScope.launch {
@@ -342,12 +412,18 @@ internal fun NativeEmbedPlayer(
                     }
                     if (extracted != null &&
                         latestSniffEnabled.value &&
-                        activeEmbedUrlRef.get() == currentEmbed &&
-                        sniffedForEmbed.compareAndSet(false, true)
+                        activeEmbedUrlRef.get() == currentEmbed
                     ) {
-                        withContext(Dispatchers.Main) {
-                            if (activeEmbedUrlRef.get() == currentEmbed && latestSniffEnabled.value) {
-                                latestExtracted.value(extracted)
+                        val shouldEmit = if (extracted.isMasterManifest) {
+                            sniffedMasterLock.compareAndSet(false, true)
+                        } else {
+                            !sniffedMasterLock.get() && sniffedFallbackLock.compareAndSet(false, true)
+                        }
+                        if (shouldEmit) {
+                            withContext(Dispatchers.Main) {
+                                if (activeEmbedUrlRef.get() == currentEmbed && latestSniffEnabled.value) {
+                                    latestExtracted.value(extracted)
+                                }
                             }
                         }
                     }
@@ -460,7 +536,7 @@ internal fun NativeEmbedPlayer(
                             if (verdict != EmbedRequestVerdict.ALLOW) {
                                 return EmbedAdShield.blockedResponse(verdict)
                             }
-                            if (latestSniffEnabled.value && !sniffedForEmbed.get()) {
+                            if (latestSniffEnabled.value && !sniffedMasterLock.get()) {
                                 val candidate = EmbedAdShield.extractMediaCandidate(request, currentEmbed)
                                 if (candidate != null &&
                                     attemptedCandidates.add(candidate.url) &&
@@ -470,12 +546,32 @@ internal fun NativeEmbedPlayer(
                                         val verified = EmbedAdShield.verifyPlayableStream(candidate)
                                         if (verified != null &&
                                             latestSniffEnabled.value &&
-                                            activeEmbedUrlRef.get() == currentEmbed &&
-                                            sniffedForEmbed.compareAndSet(false, true)
+                                            activeEmbedUrlRef.get() == currentEmbed
                                         ) {
-                                            withContext(Dispatchers.Main) {
-                                                if (activeEmbedUrlRef.get() == currentEmbed && latestSniffEnabled.value) {
-                                                    latestExtracted.value(verified)
+                                            if (verified.isMasterManifest) {
+                                                if (sniffedMasterLock.compareAndSet(false, true)) {
+                                                    sniffedFallbackLock.set(true)
+                                                    withContext(Dispatchers.Main) {
+                                                        if (activeEmbedUrlRef.get() == currentEmbed && latestSniffEnabled.value) {
+                                                            latestExtracted.value(verified)
+                                                        }
+                                                    }
+                                                }
+                                            } else {
+                                                // Let Hls.loadSource master manifest probe win first so multi-audio tracks are never lost
+                                                if (verified.type.equals("hls", true)) delay(1400L)
+                                                if (!sniffedMasterLock.get() &&
+                                                    activeEmbedUrlRef.get() == currentEmbed &&
+                                                    sniffedFallbackLock.compareAndSet(false, true)
+                                                ) {
+                                                    withContext(Dispatchers.Main) {
+                                                        if (activeEmbedUrlRef.get() == currentEmbed &&
+                                                            latestSniffEnabled.value &&
+                                                            !sniffedMasterLock.get()
+                                                        ) {
+                                                            latestExtracted.value(verified)
+                                                        }
+                                                    }
                                                 }
                                             }
                                         }
@@ -549,8 +645,8 @@ internal fun NativeEmbedPlayer(
                         }
                     }
                 }
-                tag = url to normalizedHeaders
-                if (normalizedHeaders.isNotEmpty()) loadUrl(url, normalizedHeaders) else loadUrl(url)
+                tag = effectiveUrl to normalizedHeaders
+                if (normalizedHeaders.isNotEmpty()) loadUrl(effectiveUrl, normalizedHeaders) else loadUrl(effectiveUrl)
             }
             webViewRef = webView
             container.tag = webView
@@ -565,16 +661,17 @@ internal fun NativeEmbedPlayer(
         },
         update = { container ->
             val webView = container.tag as? WebView ?: return@AndroidView
-            val targetKey = url to normalizedHeaders
+            val targetKey = effectiveUrl to normalizedHeaders
             if (webView.tag != targetKey) {
-                activeEmbedUrlRef.set(url)
-                sniffedForEmbed.set(false)
+                activeEmbedUrlRef.set(effectiveUrl)
+                sniffedMasterLock.set(false)
+                sniffedFallbackLock.set(false)
                 attemptedCandidates.clear()
                 attemptedBridgePayloads.clear()
                 probeCount.set(0)
                 webView.tag = targetKey
-                if (normalizedHeaders.isNotEmpty()) webView.loadUrl(url, normalizedHeaders)
-                else webView.loadUrl(url)
+                if (normalizedHeaders.isNotEmpty()) webView.loadUrl(effectiveUrl, normalizedHeaders)
+                else webView.loadUrl(effectiveUrl)
             }
         },
         onRelease = { container ->

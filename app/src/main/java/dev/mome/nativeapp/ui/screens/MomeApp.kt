@@ -381,6 +381,9 @@ fun MomeApp() {
                 },
                 label = "momeScreenTransition",
             ) { target ->
+                val activeProvider = providerRepository.installedProviders().firstOrNull {
+                    it.value == activeProviderValue && !it.disabled
+                } ?: providerRepository.installedProviders().firstOrNull { !it.disabled }
                 when {
                     target is MomeScreenTarget.ProviderDetail -> ProviderContentScreen(
                         item = target.ref,
@@ -403,6 +406,7 @@ fun MomeApp() {
                         manager = providerManager,
                         onProviderSelect = { selectedProviderContent = it },
                         onStoryVisibilityChanged = { storyVisible = it },
+                        activeProvider = activeProvider,
                     )
                     target is MomeScreenTarget.CollectionGrid -> MochySwipeDismissContainer(onDismiss = back) {
                         Column(Modifier.fillMaxSize().background(MaterialTheme.colorScheme.background).statusBarsPadding()) {
@@ -429,7 +433,7 @@ fun MomeApp() {
                         onMovie = { selected = it },
                         onProvider = { selectedProviderContent = it },
                     )
-                    target is MomeScreenTarget.MainTab && target.tab == Tab.Search -> screenStateHolder.SaveableStateProvider("title-search") {
+                    target is MomeScreenTarget.MainTab && target.tab == Tab.Search -> screenStateHolder.SaveableStateProvider("title-search-$activeProviderValue") {
                         SearchScreen(
                             query = query,
                             onQuery = { query = it },
@@ -441,6 +445,7 @@ fun MomeApp() {
                                 providerManagerPage = false
                                 tab = Tab.Settings
                             },
+                            activeProvider = activeProvider,
                         )
                     }
                     providersReady -> screenStateHolder.SaveableStateProvider("provider-home-$activeProviderValue") {

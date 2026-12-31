@@ -100,6 +100,55 @@ internal object ProviderFailover {
         val metadata: Map<String, Any?>,
     )
 
+    /** Query the active selected provider first; only fall back to other healthy providers if it has no match. */
+    suspend fun resolveContentForPreferredProvider(
+        title: String,
+        year: String = "",
+        mediaType: String = "",
+        preferredProvider: ProviderExtension?,
+        imdbId: String = "",
+        tmdbId: String = "",
+        manager: NativeProviderManager,
+    ): FallbackContent? {
+        val cleanTitle = title.trim()
+        val chosen = preferredProvider?.takeUnless { it.disabled }
+        if (chosen != null && cleanTitle.isNotBlank()) {
+            val match = withTimeoutOrNull(SEARCH_TIMEOUT_MS) {
+                runCatching {
+                    val rows = manager.getSearchPosts(chosen, cleanTitle)
+                    pickBestTitleMatch(rows, cleanTitle, year, mediaType)
+                }.getOrNull()
+            }
+            if (match != null) {
+                val ref = ProviderContentRef(chosen, match)
+                val meta = withTimeoutOrNull(STREAM_TIMEOUT_MS) {
+                    runCatching { manager.getMeta(chosen, ref.link) }.getOrNull()
+                }
+                val links = (meta?.get("linkList") as? List<*> ?: meta?.get("links") as? List<*>).orEmpty()
+                if (meta != null && links.isNotEmpty()) {
+                    markSuccess(chosen)
+                    return FallbackContent(ref, meta)
+                }
+            }
+        }
+        val excluded = chosen?.let { setOf(it.value) }.orEmpty()
+        resolveFallbackContent(cleanTitle, year, mediaType, manager, excluded)?.let { return it }
+
+        val anchorProvider = chosen ?: candidateOrder(manager).firstOrNull() ?: return null
+        val universalGroup = buildUniversalBackupLinkGroup(imdbId, tmdbId, mediaType.ifBlank { "movie" }, cleanTitle)
+            ?: return null
+        val postMap = mapOf(
+            "title" to cleanTitle,
+            "link" to "universal:${imdbId.ifBlank { tmdbId }}",
+            "type" to if (mediaType.equals("series", true) || mediaType.equals("tv", true)) "series" else "movie",
+            "year" to year,
+            "imdbId" to imdbId,
+            "tmdbId" to tmdbId,
+        )
+        val metaMap = postMap + mapOf("linkList" to listOf(universalGroup))
+        return FallbackContent(ProviderContentRef(anchorProvider, postMap), metaMap)
+    }
+
     /** Query other healthy providers in parallel when primary getMeta fails or yields zero playable links. */
     suspend fun resolveFallbackContent(
         title: String,
@@ -289,12 +338,12 @@ internal object ProviderFailover {
 
         return buildList {
             if (cleanImdb != null) {
-                val url = if (isTv) {
+                val baseUrl = if (isTv) {
                     "https://play4u.org/series/$cleanImdb/s-${season.toString().padStart(2, '0')}/ep-${episode.toString().padStart(2, '0')}"
                 } else {
                     "https://play4u.org/$cleanImdb"
                 }
-                add(Source("Universal Backup · Play4u", url, play4uHeaders, type = "embed"))
+                add(Source("Universal Backup · Play4u", appendPlay4uLanguageParam(baseUrl, DEFAULT_AUDIO_LANGUAGE), play4uHeaders, type = "embed"))
             }
             if (cleanTmdb != null) {
                 if (isTv) {
@@ -340,6 +389,11 @@ internal object ProviderFailover {
         )
     }
 
+    private fun isHindiPreferred(source: Source): Boolean {
+        val text = "${source.language} ${source.label}".lowercase()
+        return Regex("""\b(?:hindi|dual\s*audio|multi\s*audio)\b""").containsMatchIn(text)
+    }
+
     fun toPlayableSources(providerName: String, rows: List<Map<String, Any?>>, baseUrl: String): List<Source> =
         rows.mapIndexed { index, row ->
             val source = row.toProviderSource(index, baseUrl)
@@ -347,9 +401,9 @@ internal object ProviderFailover {
         }
             .filter { Uri.parse(it.url).scheme?.lowercase() in setOf("http", "https", "magnet") }
             .distinctBy { it.url to it.headers }
-            .sortedBy { it.isTorrent }
+            .sortedWith(compareBy<Source>({ it.isTorrent }, { !isHindiPreferred(it) }))
 
-    private fun pickBestTitleMatch(
+    internal fun pickBestTitleMatch(
         rows: List<Map<String, Any?>>,
         targetTitle: String,
         targetYear: String,

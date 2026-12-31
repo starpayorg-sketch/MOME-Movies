@@ -248,7 +248,13 @@ private fun scoreCandidate(rawText: String, target: StreamTarget): Int {
     }
     if (extractCodecTag(rawText).contains("HEVC") || extractCodecTag(rawText).contains("AV1")) score += 25
     if (extractSourceFormatTag(rawText) in setOf("Remux", "BluRay", "WEB-DL")) score += 25
-    if (extractCleanLanguages(rawText).isNotBlank()) score += 40
+    val langs = extractCleanLanguages(rawText)
+    score += when {
+        langs.contains("Hindi", ignoreCase = true) -> 180
+        langs.contains("Dual Audio", ignoreCase = true) || langs.contains("Multi Audio", ignoreCase = true) -> 115
+        langs.isNotBlank() -> 20
+        else -> 0
+    }
     if (extractFileSizeTag(rawText) != null) score += 20
     if (CAM_PENALTY_REGEX.containsMatchIn(rawText)) score -= 220
     return score

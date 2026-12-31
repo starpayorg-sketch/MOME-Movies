@@ -1221,9 +1221,9 @@ private fun Map<String, Any?>.genreLabels(): List<String> {
 
 private fun Map<String, Any?>.groupLabel(index: Int) = text("title").ifBlank { "Link ${index + 1}" }
 
-private fun Map<String, Any?>.seasonLink() = text("episodesLink").ifBlank { text("episodeLink") }
+internal fun Map<String, Any?>.seasonLink() = text("episodesLink").ifBlank { text("episodeLink") }
 
-private fun Map<String, Any?>.playableTargets(
+internal fun Map<String, Any?>.playableTargets(
     index: Int, type: String, episodes: Map<String, List<Map<String, Any?>>>,
 ): List<StreamTarget> {
     val name = groupLabel(index)
@@ -1528,10 +1528,10 @@ internal suspend fun resolveEpisode(
     error(failure)
 }
 
-private fun Map<String, Any?>.rows(key: String): List<Map<String, Any?>> =
+internal fun Map<String, Any?>.rows(key: String): List<Map<String, Any?>> =
     (this[key] as? List<*>)?.mapNotNull { it.asProviderMap() }.orEmpty()
 
 private fun Any?.asProviderMap(): Map<String, Any?>? = (this as? Map<*, *>)?.entries?.associate { it.key.toString() to it.value }
 
-private fun Map<String, Any?>.text(key: String): String = this[key]?.toString()?.takeUnless { it == "null" }.orEmpty()
+internal fun Map<String, Any?>.text(key: String): String = this[key]?.toString()?.takeUnless { it == "null" }.orEmpty()
 

@@ -3,10 +3,19 @@ package dev.mome.nativeapp
 import android.net.Uri
 import java.util.Locale
 
+internal const val DEFAULT_AUDIO_LANGUAGE = "Hindi"
+
 internal data class SkipSegment(
     val type: String,
     val startMs: Long,
     val endMs: Long,
+)
+
+internal data class WebAudioTrackOption(
+    val id: String,
+    val label: String,
+    val language: String,
+    val selected: Boolean,
 )
 
 internal data class Source(
@@ -23,6 +32,7 @@ internal data class Source(
     val language: String = "",
     val qualityTag: String = "",
     val skipSegments: List<SkipSegment> = emptyList(),
+    val isMasterManifest: Boolean = false,
 )
 
 internal data class SourceSubtitle(
@@ -145,4 +155,15 @@ internal fun languageToIsoCodes(langName: String): List<String> {
         "german" in lower -> listOf("de", "deu", "ger")
         else -> emptyList()
     }
+}
+
+internal fun appendPlay4uLanguageParam(url: String, preferredLang: String = DEFAULT_AUDIO_LANGUAGE): String {
+    if (url.isBlank()) return url
+    val uri = runCatching { Uri.parse(url) }.getOrNull() ?: return url
+    val host = uri.host.orEmpty().lowercase(Locale.US)
+    if (!host.endsWith("play4u.org")) return url
+    val iso = languageToIsoCodes(preferredLang.ifBlank { DEFAULT_AUDIO_LANGUAGE }).firstOrNull() ?: return url
+    return if (uri.getQueryParameter("lang").isNullOrBlank()) {
+        uri.buildUpon().appendQueryParameter("lang", iso).build().toString()
+    } else url
 }

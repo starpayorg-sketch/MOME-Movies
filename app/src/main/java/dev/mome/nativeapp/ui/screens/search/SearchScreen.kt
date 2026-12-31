@@ -93,6 +93,7 @@ internal fun SearchScreen(
     onSelectMovie: (Movie) -> Unit,
     onProviderSelect: (ProviderContentRef) -> Unit,
     onOpenSettings: () -> Unit,
+    activeProvider: ProviderExtension? = null,
 ) {
     val context = LocalContext.current
     val preferences = remember(context) { context.getSharedPreferences("search-history", 0) }
@@ -103,7 +104,8 @@ internal fun SearchScreen(
     }
     var draft by remember { mutableStateOf(searchInput(query)) }
     var editing by remember { mutableStateOf(false) }
-    var provider by rememberSaveable { mutableStateOf("all") }
+    // Default strictly to the active provider + TMDB; never fan out to unselected providers
+    var sourceScope by rememberSaveable { mutableStateOf("active_and_tmdb") }
     var genreName by rememberSaveable { mutableStateOf<String?>(null) }
     val genre = SearchGenre.entries.firstOrNull { it.name == genreName }
     val focusRequester = remember { FocusRequester() }
@@ -285,16 +287,15 @@ internal fun SearchScreen(
                 }
             }
             else -> {
-                val providers = manager.repository.installedProviders().filterNot { it.disabled }
-                val source = provider.takeIf { selected ->
-                    selected == "all" || selected == "cinemeta" || providers.any { it.value == selected }
-                } ?: "all"
-                SearchProviderPicker(source, providers) { provider = it }
+                val chosenProvider = activeProvider?.takeUnless { it.disabled }
+                    ?: manager.repository.installedProviders().firstOrNull { !it.disabled }
+                val effectiveScope = if (chosenProvider == null) "tmdb" else sourceScope
+                SearchProviderPicker(effectiveScope, chosenProvider) { sourceScope = it }
                 SearchMatches(
                     query,
                     manager,
-                    providers = providers.filter { source == "all" || (source != "cinemeta" && it.value == source) },
-                    includeCatalog = source == "all" || source == "cinemeta",
+                    providers = if (effectiveScope != "tmdb") listOfNotNull(chosenProvider) else emptyList(),
+                    includeCatalog = effectiveScope != "provider",
                     onProviderSelect = onProviderSelect,
                     onMovieSelect = onSelectMovie,
                     showTopResult = true,
@@ -455,22 +456,32 @@ private fun SearchIconButton(icon: Int, label: String, onClick: () -> Unit, rota
 }
 
 @Composable
-private fun SearchProviderPicker(selected: String, providers: List<ProviderExtension>, onSelect: (String) -> Unit) {
+private fun SearchProviderPicker(selected: String, activeProvider: ProviderExtension?, onSelect: (String) -> Unit) {
     var open by remember { mutableStateOf(false) }
-    val options = listOf("all" to "All sources", "cinemeta" to "Cinemeta") +
-        providers.map { it.value to it.displayName.ifBlank { it.value } }
+    val providerLabel = activeProvider?.displayName?.ifBlank { activeProvider.value }.orEmpty()
+    val options = buildList {
+        if (providerLabel.isNotBlank()) {
+            add("active_and_tmdb" to "$providerLabel + TMDB")
+            add("provider" to providerLabel)
+        }
+        add("tmdb" to "TMDB")
+    }
     Box(Modifier.padding(start = 16.dp, bottom = 4.dp)) {
         Row(
             Modifier.clip(CircleShape).background(SearchSurface).pressAction { open = true }
                 .padding(start = 12.dp, end = 8.dp, top = 6.dp, bottom = 6.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            Text(options.firstOrNull { it.first == selected }?.second ?: "All sources", style = searchTextStyle.copy(fontSize = 13.sp))
-            Icon(painterResource(R.drawable.expand_more), "Choose search provider", Modifier.padding(start = 4.dp).size(16.dp), tint = SearchSecondary)
+            Text(options.firstOrNull { it.first == selected }?.second ?: options.first().second, style = searchTextStyle.copy(fontSize = 13.sp))
+            if (options.size > 1) {
+                Icon(painterResource(R.drawable.expand_more), "Choose search scope", Modifier.padding(start = 4.dp).size(16.dp), tint = SearchSecondary)
+            }
         }
-        MomeMenu(open, { open = false }) {
-            options.forEach { (id, title) ->
-                DropdownMenuItem(text = { Text(title) }, onClick = { onSelect(id); open = false })
+        if (options.size > 1) {
+            MomeMenu(open, { open = false }) {
+                options.forEach { (id, title) ->
+                    DropdownMenuItem(text = { Text(title) }, onClick = { onSelect(id); open = false })
+                }
             }
         }
     }

@@ -54,12 +54,15 @@ import com.google.android.gms.cast.MediaLoadRequestData
 import com.google.android.gms.cast.MediaMetadata
 import com.google.android.gms.cast.framework.CastContext
 import com.google.android.gms.common.images.WebImage
+import dev.mome.nativeapp.DEFAULT_AUDIO_LANGUAGE
 import dev.mome.nativeapp.R
 import dev.mome.nativeapp.Source
+import dev.mome.nativeapp.WebAudioTrackOption
 import dev.mome.nativeapp.effectiveLanguage
 import dev.mome.nativeapp.effectiveQuality
 import dev.mome.nativeapp.languageDisplayName
 import dev.mome.nativeapp.languageToIsoCodes
+import dev.mome.nativeapp.parseLanguageFromText
 import kotlinx.coroutines.delay
 
 internal enum class WatchMenu(val title: String) {
@@ -364,7 +367,9 @@ private fun TrackOptions(
     type: Int,
     source: Source? = null,
     sourceChoice: ((Source) -> Unit)? = null,
-    preferredAudioLang: String = "",
+    webAudioTracks: List<WebAudioTrackOption> = emptyList(),
+    onSelectWebAudio: ((WebAudioTrackOption) -> Unit)? = null,
+    preferredAudioLang: String = DEFAULT_AUDIO_LANGUAGE,
     onSelectPreferredLanguage: (String) -> Unit = {},
     subtitleOffsetMs: Long = 0L,
     onSetSubtitleOffset: (Long) -> Unit = {},
@@ -403,22 +408,53 @@ private fun TrackOptions(
         }
     }
     val parameters = player?.trackSelectionParameters
-    fun apply(disabled: Boolean = false, override: TrackSelectionOverride? = null, pickedLang: String = "") {
+    fun resolveTrackLanguageName(format: Format): String {
+        val fromIso = format.language?.takeIf { it.isNotBlank() && !it.equals("und", true) }
+            ?.let(::languageDisplayName)
+            ?.takeIf { it != "Default" }
+        val fromLabel = format.label?.let(::parseLanguageFromText)?.takeIf { it.isNotBlank() }
+        return fromIso ?: fromLabel ?: ""
+    }
+    fun apply(
+        disabled: Boolean = false,
+        override: TrackSelectionOverride? = null,
+        pickedLang: String = "",
+        rawFormatLang: String = "",
+    ) {
         if (player == null) return
         val builder = parameters!!
             .buildUpon()
             .clearOverridesOfType(type)
             .setTrackTypeDisabled(type, disabled)
             .apply {
-                override?.let(::addOverride)
                 if (type == C.TRACK_TYPE_AUDIO && pickedLang.isNotBlank()) {
-                    val iso = languageToIsoCodes(pickedLang)
-                    if (iso.isNotEmpty()) setPreferredAudioLanguages(*iso.toTypedArray())
+                    val isoList = (listOfNotNull(rawFormatLang.takeIf { it.isNotBlank() && !it.equals("und", true) }) +
+                        languageToIsoCodes(pickedLang)).distinct()
+                    if (isoList.isNotEmpty()) setPreferredAudioLanguages(*isoList.toTypedArray())
+                    var appliedMulti = false
+                    groups.forEach { g ->
+                        for (i in 0 until g.length) {
+                            if (!g.isTrackSupported(i)) continue
+                            val f = g.getTrackFormat(i)
+                            if (resolveTrackLanguageName(f).equals(pickedLang, ignoreCase = true)) {
+                                addOverride(TrackSelectionOverride(g.mediaTrackGroup, i))
+                                appliedMulti = true
+                                break
+                            }
+                        }
+                    }
+                    if (!appliedMulti) override?.let(::addOverride)
+                } else {
+                    if (type == C.TRACK_TYPE_AUDIO) {
+                        val defIso = languageToIsoCodes(DEFAULT_AUDIO_LANGUAGE)
+                        if (defIso.isNotEmpty()) setPreferredAudioLanguages(*defIso.toTypedArray())
+                    }
+                    override?.let(::addOverride)
                 }
             }
         player.trackSelectionParameters = builder.build()
-        if (type == C.TRACK_TYPE_AUDIO && pickedLang.isNotBlank()) {
-            onSelectPreferredLanguage(pickedLang)
+        if (type == C.TRACK_TYPE_AUDIO) {
+            onSelectPreferredLanguage(pickedLang.ifBlank { DEFAULT_AUDIO_LANGUAGE })
         }
         close()
     }
@@ -450,6 +486,23 @@ private fun TrackOptions(
         }
     }
 
+    if (type == C.TRACK_TYPE_AUDIO && (player == null || groups.isEmpty()) && webAudioTracks.isNotEmpty()) {
+        SectionMiniHeader("Embed player audio")
+        webAudioTracks.forEach { track ->
+            Option(
+                label = track.label,
+                selected = track.selected,
+                icon = trackIcon,
+                palette = palette,
+            ) {
+                onSelectPreferredLanguage(track.language.ifBlank { track.label })
+                onSelectWebAudio?.invoke(track)
+                close()
+            }
+        }
+        if (groups.isEmpty() || player == null) return
+    }
+
     if (type == C.TRACK_TYPE_VIDEO && groups.isEmpty() && qualityAlternatives.isNotEmpty()) {
         SectionMiniHeader("Available resolutions")
         qualityAlternatives.forEach { alt ->
@@ -465,7 +518,7 @@ private fun TrackOptions(
             }
         }
     } else if (groups.isEmpty() || player == null) {
-        if (dubAlternatives.isEmpty()) {
+        if (dubAlternatives.isEmpty() && (type != C.TRACK_TYPE_AUDIO || webAudioTracks.isEmpty())) {
             Text(
                 if (type == C.TRACK_TYPE_TEXT) "No subtitles available for this stream."
                 else "No alternate tracks available for this stream.",
@@ -478,15 +531,15 @@ private fun TrackOptions(
         if (type == C.TRACK_TYPE_TEXT) {
             Option("Off", selected = disabled, icon = trackIcon, palette = palette) { apply(disabled = true) }
         }
-        val autoLabel = if (type == C.TRACK_TYPE_AUDIO && preferredAudioLang.isNotBlank()) "Automatic ($preferredAudioLang)" else "Automatic"
+        val autoLabel = if (type == C.TRACK_TYPE_AUDIO) "Automatic ($DEFAULT_AUDIO_LANGUAGE)" else "Automatic"
         Option(autoLabel, selected = !disabled && parameters?.overrides?.values?.none { it.type == type } == true, icon = trackIcon, palette = palette) {
-            apply()
+            apply(pickedLang = if (type == C.TRACK_TYPE_AUDIO) DEFAULT_AUDIO_LANGUAGE else "")
         }
         groups.forEach { group ->
             for (index in 0 until group.length) {
                 if (!group.isTrackSupported(index)) continue
                 val format = group.getTrackFormat(index)
-                val langDisplay = format.language?.let { languageDisplayName(it) }.orEmpty().takeIf { it != "Default" }
+                val langDisplay = resolveTrackLanguageName(format).takeIf { it.isNotBlank() }
                 val cleanLbl = format.label?.trim().orEmpty()
                 val label = when {
                     type == C.TRACK_TYPE_VIDEO && format.height > 0 -> {
@@ -522,6 +575,7 @@ private fun TrackOptions(
                     apply(
                         override = TrackSelectionOverride(group.mediaTrackGroup, index),
                         pickedLang = langDisplay.orEmpty(),
+                        rawFormatLang = format.language.orEmpty(),
                     )
                 }
             }
@@ -616,8 +670,10 @@ internal fun WatchOptions(
     onSetAudioBoost: (Int) -> Unit = {},
     seekStepSec: Int = 10,
     onSetSeekStep: (Int) -> Unit = {},
-    preferredAudioLang: String = "",
+    preferredAudioLang: String = DEFAULT_AUDIO_LANGUAGE,
     onSelectPreferredLanguage: (String) -> Unit = {},
+    webAudioTracks: List<WebAudioTrackOption> = emptyList(),
+    onSelectWebAudio: ((WebAudioTrackOption) -> Unit)? = null,
     subtitleOffsetMs: Long = 0L,
     onSetSubtitleOffset: (Long) -> Unit = {},
     captionSize: Float = 16f,
@@ -759,6 +815,8 @@ internal fun WatchOptions(
                 type = C.TRACK_TYPE_AUDIO,
                 source = source,
                 sourceChoice = sourceChoice,
+                webAudioTracks = webAudioTracks,
+                onSelectWebAudio = onSelectWebAudio,
                 preferredAudioLang = preferredAudioLang,
                 onSelectPreferredLanguage = onSelectPreferredLanguage,
                 palette = palette,

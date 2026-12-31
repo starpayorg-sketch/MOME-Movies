@@ -9,10 +9,14 @@ import androidx.webkit.ScriptHandler
 import androidx.webkit.WebViewCompat
 import androidx.webkit.WebViewFeature
 import android.webkit.JavascriptInterface
+import dev.mome.nativeapp.DEFAULT_AUDIO_LANGUAGE
 import dev.mome.nativeapp.SkipAndSubtitleHelper
 import dev.mome.nativeapp.SkipSegment
 import dev.mome.nativeapp.Source
 import dev.mome.nativeapp.SourceSubtitle
+import dev.mome.nativeapp.WebAudioTrackOption
+import dev.mome.nativeapp.languageDisplayName
+import dev.mome.nativeapp.languageToIsoCodes
 import dev.mome.nativeapp.parseLanguageFromText
 import dev.mome.nativeapp.parseQualityFromText
 import kotlinx.coroutines.Dispatchers
@@ -457,11 +461,14 @@ internal object EmbedAdShield {
                         val fakeSegmentCount = lines.count { !it.startsWith("#") && STREAM_FAKE_SEGMENT_REGEX.containsMatchIn(it) }
                         if (fakeSegmentCount >= 2) return@use null
                     }
+                    val audioSummary = if (isMaster) parseHlsMasterAudioLanguages(lines) else ""
                     return@use Source(
-                        label = "Direct HLS Stream",
+                        label = if (audioSummary.isNotBlank()) "Direct HLS · $audioSummary" else "Direct HLS Stream",
                         url = finalUrl,
                         headers = finalHeaders,
                         type = "hls",
+                        language = audioSummary,
+                        isMasterManifest = isMaster,
                     )
                 }
 
@@ -602,29 +609,81 @@ internal object EmbedAdShield {
 
         if (rawEntries.isEmpty()) return@withContext (null to skipList)
 
+        val hindiFirstEntries = rawEntries.sortedWith(
+            compareByDescending<Source> {
+                val txt = "${it.language} ${it.label}".lowercase(Locale.US)
+                when {
+                    "hindi" in txt -> 2
+                    "dual" in txt || "multi" in txt -> 1
+                    else -> 0
+                }
+            }.thenByDescending { it.type == "hls" },
+        )
+
         var primaryVerified: Source? = null
         val verifiedAlternatives = mutableListOf<Source>()
-        for (entry in rawEntries.take(8)) {
+        for (entry in hindiFirstEntries.take(8)) {
             val verified = verifyPlayableStream(SniffedStreamCandidate(entry.url, entry.headers, entry.type))
             if (verified != null) {
+                val mergedLang = entry.language.ifBlank { verified.language }
                 val enriched = verified.copy(
                     label = entry.label,
                     subtitles = subtitles,
-                    language = entry.language,
+                    language = mergedLang,
                     qualityTag = entry.qualityTag,
                     skipSegments = skipList,
+                    isMasterManifest = verified.isMasterManifest,
                 )
                 if (primaryVerified == null) primaryVerified = enriched
+                else if (!primaryVerified.isMasterManifest && enriched.isMasterManifest) primaryVerified = enriched
                 verifiedAlternatives += enriched
-            } else if (verifiedAlternatives.isNotEmpty() || rawEntries.size > 1) {
+            } else if (verifiedAlternatives.isNotEmpty() || hindiFirstEntries.size > 1) {
                 // Keep lazy unprobed siblings (other dubbed languages) so user can pick them from Language menu
                 verifiedAlternatives += entry
             }
         }
         val winner = primaryVerified ?: return@withContext (null to skipList)
-        val mergedAlts = (verifiedAlternatives + rawEntries.drop(8))
+        val mergedAlts = (verifiedAlternatives + hindiFirstEntries.drop(8))
             .distinctBy { it.url to it.label }
         return@withContext (winner.copy(alternatives = mergedAlts) to skipList)
+    }
+
+    fun parseWebAudioTracks(rawJson: String): List<WebAudioTrackOption> {
+        val obj = runCatching { JSONObject(rawJson) }.getOrNull() ?: return emptyList()
+        val arr = obj.optJSONArray("webAudioTracks") ?: return emptyList()
+        val out = ArrayList<WebAudioTrackOption>(arr.length())
+        for (i in 0 until arr.length()) {
+            val it = arr.optJSONObject(i) ?: continue
+            val id = it.optString("id").ifBlank { i.toString() }
+            val code = it.optString("lang").trim()
+            val name = it.optString("name").trim()
+            val resolvedLang = parseLanguageFromText("$name $code")
+                .ifBlank { if (code.isNotBlank() && !code.equals("und", true)) languageDisplayName(code) else "" }
+            val label = name.ifBlank { resolvedLang }.ifBlank { "Track ${i + 1}" }
+            out += WebAudioTrackOption(
+                id = id,
+                label = label,
+                language = resolvedLang.ifBlank { code },
+                selected = it.optBoolean("selected", false),
+            )
+        }
+        return out.distinctBy { it.id to it.label }
+    }
+
+    private fun parseHlsMasterAudioLanguages(lines: List<String>): String {
+        val langs = LinkedHashSet<String>()
+        for (line in lines) {
+            if (!line.startsWith("#EXT-X-MEDIA:") || !line.contains("TYPE=AUDIO", ignoreCase = true)) continue
+            val rawLang = Regex("""LANGUAGE="([^"]+)"""").find(line)?.groupValues?.getOrNull(1).orEmpty()
+            val rawName = Regex("""NAME="([^"]+)"""").find(line)?.groupValues?.getOrNull(1).orEmpty()
+            val display = parseLanguageFromText("$rawName $rawLang")
+                .ifBlank { if (rawLang.isNotBlank() && !rawLang.equals("und", true)) languageDisplayName(rawLang) else "" }
+                .ifBlank { rawName }
+            if (display.isNotBlank()) langs.add(display)
+        }
+        if (langs.isEmpty()) return ""
+        val ordered = langs.sortedByDescending { it.equals(DEFAULT_AUDIO_LANGUAGE, ignoreCase = true) }
+        return ordered.take(4).joinToString(" · ")
     }
 
     private fun resolveAbsoluteUrl(raw: String, baseUrl: String): String {
@@ -1048,6 +1107,97 @@ internal object EmbedAdShield {
   } catch (_) {}
 
   var hlsHooked = false;
+  function reportHlsAudioTracks(hls){
+    try {
+      var list = (hls && (hls.audioTracks || hls.allAudioTracks)) || [];
+      var active = hls && typeof hls.audioTrack === 'number' ? hls.audioTrack : -1;
+      if (list && list.length) {
+        var mapped = [];
+        for (var i = 0; i < list.length; i++) {
+          var tr = list[i] || {};
+          mapped.push({
+            id: String(i),
+            lang: String(tr.lang || tr.language || ''),
+            name: String(tr.name || tr.label || ''),
+            selected: i === active
+          });
+        }
+        emitBridge({ webAudioTracks: mapped });
+        return;
+      }
+      var playItem = (window.__PA_PLAY__ && (window.__PA_PLAY__.item || (window.__PA_PLAY__.streams && window.__PA_PLAY__.streams[0]))) || null;
+      var langs = playItem && Array.isArray(playItem.languages) ? playItem.languages : [];
+      if (langs.length) {
+        var pref = String(window.__PA_PREF_LANG__ || 'hi').toLowerCase();
+        var fallback = [];
+        for (var j = 0; j < langs.length; j++) {
+          var lg = langs[j] || {};
+          var code = String(lg.code || '').toLowerCase();
+          fallback.push({
+            id: String(j),
+            lang: code,
+            name: String(lg.name || code),
+            selected: code === pref
+          });
+        }
+        emitBridge({ webAudioTracks: fallback });
+      }
+    } catch (_) {}
+  }
+
+  window.__sadifySetAudio = function(trackId, langHint){
+    try {
+      var hls = window.__sadifyActiveHls;
+      var lowHint = String(langHint || '').toLowerCase().trim();
+      var wantCodes = [];
+      if (lowHint.indexOf('hindi') >= 0 || lowHint === 'hi' || lowHint === 'hin') wantCodes = ['hi','hin','hindi'];
+      else if (lowHint.indexOf('english') >= 0 || lowHint === 'en' || lowHint === 'eng') wantCodes = ['en','eng','english'];
+      else if (lowHint.indexOf('tamil') >= 0 || lowHint === 'ta' || lowHint === 'tam') wantCodes = ['ta','tam','tamil'];
+      else if (lowHint.indexOf('telugu') >= 0 || lowHint === 'te' || lowHint === 'tel') wantCodes = ['te','tel','telugu'];
+      else if (lowHint) wantCodes = [lowHint];
+
+      if (hls && hls.audioTracks && hls.audioTracks.length) {
+        var tracks = hls.audioTracks;
+        var chosenIdx = -1;
+        var numId = Number(trackId);
+        if (Number.isFinite(numId) && numId >= 0 && numId < tracks.length) chosenIdx = numId;
+        if (wantCodes.length) {
+          for (var i = 0; i < tracks.length; i++) {
+            var c = String(tracks[i].lang || tracks[i].name || '').toLowerCase();
+            for (var w = 0; w < wantCodes.length; w++) {
+              if (c === wantCodes[w] || c.indexOf(wantCodes[w]) >= 0) { chosenIdx = i; break; }
+            }
+            if (chosenIdx >= 0 && chosenIdx === i) break;
+          }
+        }
+        if (chosenIdx >= 0) {
+          var tr = tracks[chosenIdx];
+          if (typeof hls.setAudioOption === 'function') {
+            try { hls.setAudioOption({ lang: tr.lang || undefined, name: tr.name || undefined, groupId: tr.groupId || undefined }); } catch(_) { hls.audioTrack = chosenIdx; }
+          } else {
+            hls.audioTrack = chosenIdx;
+          }
+          window.__PA_PREF_LANG__ = tr.lang || wantCodes[0] || '';
+          reportHlsAudioTracks(hls);
+          return 'OK';
+        }
+      }
+      if (wantCodes.length) {
+        window.__PA_PREF_LANG__ = wantCodes[0];
+        var opts = document.querySelectorAll('[data-lang],[data-audio-index],.pa-audio-opt,[role="menuitemradio"]');
+        for (var k = 0; k < opts.length; k++) {
+          var el = opts[k];
+          var txt = ((el.getAttribute('data-lang') || '') + ' ' + (el.textContent || '')).toLowerCase();
+          for (var u = 0; u < wantCodes.length; u++) {
+            if (txt.indexOf(wantCodes[u]) >= 0) { el.click(); return 'OK'; }
+          }
+        }
+        return 'RELOAD:' + wantCodes[0];
+      }
+    } catch (_) {}
+    return 'NONE';
+  };
+
   function hookHlsProto(HlsCtor){
     try {
       if (!hlsHooked && HlsCtor && HlsCtor.prototype && HlsCtor.prototype.loadSource) {
@@ -1055,6 +1205,16 @@ internal object EmbedAdShield {
         var origLoad = HlsCtor.prototype.loadSource;
         HlsCtor.prototype.loadSource = function(srcUrl){
           try {
+            window.__sadifyActiveHls = this;
+            var selfHls = this;
+            if (typeof selfHls.on === 'function' && HlsCtor.Events) {
+              if (!selfHls.__sadifyAudioBound) {
+                selfHls.__sadifyAudioBound = true;
+                selfHls.on(HlsCtor.Events.MANIFEST_PARSED, function(){ reportHlsAudioTracks(selfHls); });
+                selfHls.on(HlsCtor.Events.AUDIO_TRACKS_UPDATED, function(){ reportHlsAudioTracks(selfHls); });
+                selfHls.on(HlsCtor.Events.AUDIO_TRACK_SWITCHED, function(){ reportHlsAudioTracks(selfHls); });
+              }
+            }
             if (srcUrl && typeof srcUrl === 'string' && srcUrl.indexOf('blob:') !== 0) {
               emitBridge({ streams: [{ url: srcUrl, label: 'Direct HLS', type: 'hls' }] });
             }
@@ -1068,6 +1228,7 @@ internal object EmbedAdShield {
   function tryHookHlsAndBakedMeta(){
     try {
       hookHlsProto(window.Hls);
+      reportHlsAudioTracks(window.__sadifyActiveHls);
       var em = window.embedMeta;
       if (em && typeof em === 'object') {
         var baked = [];

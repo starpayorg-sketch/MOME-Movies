@@ -50,9 +50,10 @@ internal fun StreamPicker(
     manager: NativeProviderManager,
     onProviderSelect: (ProviderContentRef) -> Unit,
     palette: SynopsisPalette? = null,
+    preferredProviderValue: String? = null,
 ) {
     var searchOpen by remember(movie.id) { mutableStateOf(false) }
-    var selectedProviderFilter by remember(movie.id) { mutableStateOf<String?>(null) }
+    var selectedProviderFilter by remember(movie.id, preferredProviderValue) { mutableStateOf<String?>(preferredProviderValue) }
     val providers = remember(manager) { manager.repository.installedProviders() }
     val haptics = rememberMomeHaptics()
 

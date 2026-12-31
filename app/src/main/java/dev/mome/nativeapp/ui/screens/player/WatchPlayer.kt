@@ -199,7 +199,10 @@ internal fun WatchScreen(
     }
     var audioBoostGainMb by remember { mutableIntStateOf(prefs.getInt("audioBoostGainMb", 0)) }
     var seekStepSec by remember { mutableIntStateOf(prefs.getInt("seekStepSec", 10)) }
-    var preferredAudioLang by remember { mutableStateOf(prefs.getString("preferredAudioLang", "").orEmpty()) }
+    // Default language always begins on Hindi automatically when opening each title
+    var preferredAudioLang by remember(source.resumeKey) { mutableStateOf(DEFAULT_AUDIO_LANGUAGE) }
+    var webAudioTracks by remember(source.resumeKey) { mutableStateOf<List<WebAudioTrackOption>>(emptyList()) }
+    var webAudioCommand by remember(source.resumeKey) { mutableStateOf<Pair<Long, WebAudioTrackOption>?>(null) }
     var captionSize by remember { mutableFloatStateOf(prefs.getFloat("captionSize", 16f)) }
     var captionOpacity by remember { mutableFloatStateOf(prefs.getFloat("captionOpacity", 1f)) }
     var captionBottomPadding by remember { mutableFloatStateOf(prefs.getFloat("captionBottomPadding", 10f)) }
@@ -627,15 +630,22 @@ internal fun WatchScreen(
                                 headers = media.headers,
                                 modifier = if (headlessHidden) Modifier.size(1.dp).alpha(0f) else Modifier.fillMaxSize(),
                                 enableStreamSniff = headlessHidden || (source.url to source.headers) !in sniffRejectedKeys,
+                                preferredAudioLanguage = preferredAudioLang,
+                                webAudioRequest = webAudioCommand,
                                 onLoadingChanged = { loading ->
                                     buffering = if (headlessHidden) true else loading
                                 },
                                 onFullscreenToggle = { wantFull -> if (!headlessHidden) fullscreen = wantFull },
+                                onWebAudioTracksChanged = { tracks ->
+                                    if (tracks.isNotEmpty()) webAudioTracks = tracks
+                                },
                                 onSkipSegmentsExtracted = { skips ->
                                     if (skips.isNotEmpty()) extractedSkipSegments = skips
                                 },
                                 onStreamExtracted = { extracted ->
-                                    if ((headlessHidden || (source.url to source.headers) !in sniffRejectedKeys) && sniffedStream == null) {
+                                    val canUpgradeSniff = sniffedStream == null ||
+                                        (!sniffedStream!!.isMasterManifest && extracted.isMasterManifest)
+                                    if ((headlessHidden || (source.url to source.headers) !in sniffRejectedKeys) && canUpgradeSniff) {
                                         val prefMatch = if (preferredAudioLang.isNotBlank()) {
                                             extracted.alternatives.firstOrNull {
                                                 !it.type.equals("embed", true) &&
@@ -651,6 +661,7 @@ internal fun WatchScreen(
                                         if (extracted.skipSegments.isNotEmpty()) {
                                             extractedSkipSegments = extracted.skipSegments
                                         }
+                                        engine?.currentPosition?.takeIf { it > 0L }?.let { pendingSeek = it }
                                         sniffedStream = chosen.copy(
                                             resumeKey = source.resumeKey,
                                             mediaTitle = source.mediaTitle,
@@ -812,6 +823,33 @@ internal fun WatchScreen(
                                         ) {
                                             Text(
                                                 "Next backup",
+                                                color = Color.White,
+                                                fontSize = 11.sp,
+                                                fontWeight = FontWeight.SemiBold,
+                                            )
+                                        }
+                                    }
+                                    if (webAudioTracks.isNotEmpty() || media.url.contains("play4u.org", ignoreCase = true) ||
+                                        source.alternatives.any { it.effectiveLanguage().isNotBlank() }
+                                    ) {
+                                        Row(
+                                            modifier = Modifier
+                                                .clip(RoundedCornerShape(50))
+                                                .background(Color.Black.copy(alpha = 0.62f))
+                                                .border(0.75.dp, Color.White.copy(alpha = 0.22f), RoundedCornerShape(50))
+                                                .clickable { menu = WatchMenu.AUDIO }
+                                                .padding(horizontal = 11.dp, vertical = 6.dp),
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(5.dp),
+                                        ) {
+                                            Icon(
+                                                painter = painterResource(R.drawable.ic_settings_content_language),
+                                                contentDescription = "Language & audio",
+                                                tint = Color.White,
+                                                modifier = Modifier.size(14.dp),
+                                            )
+                                            Text(
+                                                preferredAudioLang.ifBlank { DEFAULT_AUDIO_LANGUAGE }.take(9),
                                                 color = Color.White,
                                                 fontSize = 11.sp,
                                                 fontWeight = FontWeight.SemiBold,
@@ -1067,8 +1105,12 @@ internal fun WatchScreen(
             },
             preferredAudioLang = preferredAudioLang,
             onSelectPreferredLanguage = { lang ->
-                preferredAudioLang = lang
-                prefs.edit().putString("preferredAudioLang", lang).apply()
+                preferredAudioLang = lang.ifBlank { DEFAULT_AUDIO_LANGUAGE }
+            },
+            webAudioTracks = webAudioTracks,
+            onSelectWebAudio = { track ->
+                webAudioCommand = SystemClock.elapsedRealtime() to track
+                webAudioTracks = webAudioTracks.map { it.copy(selected = it.id == track.id && it.label == track.label) }
             },
             subtitleOffsetMs = subtitleOffsetMs,
             onSetSubtitleOffset = { off -> subtitleOffsetMs = off },
