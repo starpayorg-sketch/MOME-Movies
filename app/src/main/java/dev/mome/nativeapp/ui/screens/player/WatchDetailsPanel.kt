@@ -38,6 +38,7 @@ internal fun WatchDetailsPanel(
     onHeaderHeight: (Int) -> Unit, openQueue: () -> Unit,
     onCast: (() -> Unit)? = null,
     isCasting: Boolean = false,
+    onOpenSources: (() -> Unit)? = null,
 ) {
     val shape = RoundedCornerShape(topStart = 24.dp, topEnd = 24.dp)
     var expanded by remember(title) { mutableStateOf(false) }
@@ -57,6 +58,20 @@ internal fun WatchDetailsPanel(
         LazyColumn(Modifier.springEdge(), contentPadding = PaddingValues(start = 17.dp, end = 17.dp, bottom = 20.dp)) {
             item {
                 Row(Modifier.springEdge(horizontal = true).horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(7.dp)) {
+                    if (onOpenSources != null) {
+                        Text(
+                            "Switch Server ▾",
+                            Modifier
+                                .clip(pill)
+                                .background(Color.White.copy(alpha = .16f), pill)
+                                .border(.7.dp, glassEdge, pill)
+                                .clickable(onClick = onOpenSources)
+                                .padding(horizontal = 11.dp, vertical = 5.dp),
+                            color = Color.White,
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.SemiBold,
+                        )
+                    }
                     tags.forEach { tag ->
                         Text(tag, Modifier.background(glassFill, pill).border(.7.dp, glassEdge, pill)
                             .padding(horizontal = 11.dp, vertical = 5.dp), color = Color.White, fontSize = 11.sp)

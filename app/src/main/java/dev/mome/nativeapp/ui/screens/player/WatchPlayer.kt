@@ -13,16 +13,21 @@ import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.LocalActivity
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.lerp
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalView
@@ -403,7 +408,7 @@ internal fun WatchScreen(
     val records by remember(downloads) { downloads.observe() }.collectAsState(initial = emptyList())
     val downloadSources = remember(source) {
         (listOf(source) + source.alternatives).distinctBy { it.originalUrl to it.headers }
-            .filter { Uri.parse(it.originalUrl).scheme in listOf("http", "https", "magnet") }
+            .filter { !it.type.equals("embed", true) && Uri.parse(it.originalUrl).scheme in listOf("http", "https", "magnet") }
     }
     val transfer = records.firstOrNull { it.id == transferId } ?: records.firstOrNull { row ->
         downloadSources.any { it.originalUrl == row.url && it.headers == row.headers }
@@ -436,12 +441,15 @@ internal fun WatchScreen(
         val stageBorder = with(density) { normalStageHeight.toPx() }
         val dragHandleBorder = stageBorder + with(density) { 180.dp.toPx() }
         val rootWidth = constraints.maxWidth
+        val isEmbedSource = prepared?.type.equals("embed", ignoreCase = true) ||
+            source.type.equals("embed", ignoreCase = true)
         val touch = if (miniMode || fullscreen || pip || controlsLocked) Modifier else Modifier.followWatchDrag(motion,
             hit = { point ->
                 when {
                     portraitStage -> WatchDrag.ExitPortrait
-                    point.y < stageBorder -> WatchDrag.Video
-                    point.y < dragHandleBorder -> WatchDrag.Title
+                    !isEmbedSource && point.y < stageBorder -> WatchDrag.Video
+                    point.y in stageBorder..dragHandleBorder -> WatchDrag.Title
+                    !isEmbedSource && point.y < dragHandleBorder -> WatchDrag.Title
                     else -> null
                 }
             },
@@ -482,6 +490,7 @@ internal fun WatchScreen(
                         contentAlignment = Alignment.Center,
                     ) {
                         val media = prepared
+                        val isEmbed = media?.type.equals("embed", ignoreCase = true)
                         val castState = LocalMomeCastState.current ?: rememberMomeCastState()
                         val watchSubtitle = remember(source.url, provider, current?.title, title) {
                             when {
@@ -493,15 +502,15 @@ internal fun WatchScreen(
                                 else -> "Sadify"
                             }
                         }
-                        val activeCastStream = castState.isConnected && castState.isCastingMedia
+                        val activeCastStream = !isEmbed && castState.isConnected && castState.isCastingMedia
                         LaunchedEffect(activeCastStream, engine) {
                             if (activeCastStream) {
                                 engine?.pause()
                             }
                         }
-                        LaunchedEffect(media?.url, castState.isConnected) {
+                        LaunchedEffect(media?.url, isEmbed, castState.isConnected) {
                             val streamUrl = media?.url.orEmpty()
-                            if (castState.isConnected && castState.isCastingMedia &&
+                            if (!isEmbed && castState.isConnected && castState.isCastingMedia &&
                                 streamUrl.isNotBlank() &&
                                 (streamUrl.startsWith("http://", true) || streamUrl.startsWith("https://", true)) &&
                                 castState.currentSourceUrl != streamUrl
@@ -521,35 +530,51 @@ internal fun WatchScreen(
                         }
                     if (media != null && media.url.isNotBlank())
                         key(source.resumeKey, media.url, media.headers, attempt) {
-                            NativeStreamPlayer(
-                                url = media.url,
-                                headers = media.headers,
-                                subtitles = media.subtitles,
-                                streamType = media.type,
-                                playbackSpeed = if (boost) 2f else speed,
-                                resizeMode = resize,
-                                subtitleFontSizeSp = prefs.getFloat("captionSize", 16f),
-                                subtitleOpacity = prefs.getFloat("captionOpacity", 1f),
-                                subtitleBottomPadding =
-                                    (prefs.getFloat("captionBottomPadding", 10f) / 240f).coerceIn(
-                                        0f,
-                                        .2f,
-                                    ),
-                                startPositionMs = pendingSeek,
-                                showController = false,
-                                modifier = if (resize == AspectRatioFrameLayout.RESIZE_MODE_FIT) Modifier.aspectRatio(ratio) else Modifier.fillMaxSize(),
-                                onReleasePosition = { pos, dur ->
-                                    if (dur > 0) progress.save(media.resumeKey, pos, dur, resumeMedia)
-                                },
-                                onAmbientFrame = if (!miniMode && !pip && !audioOnly) { frame -> ambient = frame } else null,
-                                onPlayerReady = {
-                                    engine = it
-                                    if (activeCastStream) it?.pause()
-                                },
-                                onLoadingChanged = { buffering = it },
-                                onPlayingChanged = { playing = it },
-                                onError = { failed(it) },
-                            )
+                            if (isEmbed) {
+                                DisposableEffect(Unit) {
+                                    engine = null
+                                    playing = true
+                                    onDispose { playing = false }
+                                }
+                                NativeEmbedPlayer(
+                                    url = media.url,
+                                    headers = media.headers,
+                                    modifier = Modifier.fillMaxSize(),
+                                    onLoadingChanged = { buffering = it },
+                                    onFullscreenToggle = { wantFull -> fullscreen = wantFull },
+                                    onError = { failed(it) },
+                                )
+                            } else {
+                                NativeStreamPlayer(
+                                    url = media.url,
+                                    headers = media.headers,
+                                    subtitles = media.subtitles,
+                                    streamType = media.type,
+                                    playbackSpeed = if (boost) 2f else speed,
+                                    resizeMode = resize,
+                                    subtitleFontSizeSp = prefs.getFloat("captionSize", 16f),
+                                    subtitleOpacity = prefs.getFloat("captionOpacity", 1f),
+                                    subtitleBottomPadding =
+                                        (prefs.getFloat("captionBottomPadding", 10f) / 240f).coerceIn(
+                                            0f,
+                                            .2f,
+                                        ),
+                                    startPositionMs = pendingSeek,
+                                    showController = false,
+                                    modifier = if (resize == AspectRatioFrameLayout.RESIZE_MODE_FIT) Modifier.aspectRatio(ratio) else Modifier.fillMaxSize(),
+                                    onReleasePosition = { pos, dur ->
+                                        if (dur > 0) progress.save(media.resumeKey, pos, dur, resumeMedia)
+                                    },
+                                    onAmbientFrame = if (!miniMode && !pip && !audioOnly) { frame -> ambient = frame } else null,
+                                    onPlayerReady = {
+                                        engine = it
+                                        if (activeCastStream) it?.pause()
+                                    },
+                                    onLoadingChanged = { buffering = it },
+                                    onPlayingChanged = { playing = it },
+                                    onError = { failed(it) },
+                                )
+                            }
                         }
                     if (!pip) {
                         if (miniMode) {
@@ -577,6 +602,102 @@ internal fun WatchScreen(
                                 },
                                 onClosePlayer = ::back,
                             )
+                        } else if (isEmbed) {
+                            if (buffering && message.isEmpty()) {
+                                CircularProgressIndicator(
+                                    modifier = Modifier.size(30.dp),
+                                    strokeWidth = 2.5.dp,
+                                    color = Color.White.copy(alpha = 0.88f),
+                                )
+                            }
+                            if (message.isNotEmpty()) {
+                                Column(
+                                    modifier = Modifier
+                                        .align(Alignment.Center)
+                                        .clip(RoundedCornerShape(16.dp))
+                                        .background(Color.Black.copy(alpha = 0.82f))
+                                        .border(0.75.dp, Color.White.copy(alpha = 0.16f), RoundedCornerShape(16.dp))
+                                        .padding(horizontal = 18.dp, vertical = 14.dp),
+                                    horizontalAlignment = Alignment.CenterHorizontally,
+                                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                                ) {
+                                    Text(message, color = Color.White, fontSize = 13.sp)
+                                    TextButton(onClick = {
+                                        tried.clear()
+                                        failure = ""
+                                        if (retryExtraction != null) retryExtraction() else attempt++
+                                    }) { Text("Retry") }
+                                }
+                            }
+                            Row(
+                                modifier = Modifier
+                                    .align(Alignment.TopCenter)
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 10.dp, vertical = 8.dp),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                IconButton(
+                                    onClick = ::back,
+                                    modifier = Modifier
+                                        .size(34.dp)
+                                        .clip(CircleShape)
+                                        .background(Color.Black.copy(alpha = 0.56f)),
+                                ) {
+                                    Icon(
+                                        painter = painterResource(R.drawable.provider_back),
+                                        contentDescription = "Back",
+                                        tint = Color.White,
+                                        modifier = Modifier.size(18.dp),
+                                    )
+                                }
+                                Row(
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                ) {
+                                    if (source.alternatives.size > 1) {
+                                        Row(
+                                            modifier = Modifier
+                                                .clip(RoundedCornerShape(50))
+                                                .background(Color.Black.copy(alpha = 0.62f))
+                                                .border(0.75.dp, Color.White.copy(alpha = 0.22f), RoundedCornerShape(50))
+                                                .clickable { menu = WatchMenu.SOURCES }
+                                                .padding(horizontal = 11.dp, vertical = 6.dp),
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(5.dp),
+                                        ) {
+                                            Icon(
+                                                painter = painterResource(R.drawable.provider_sources),
+                                                contentDescription = "Switch server",
+                                                tint = Color.White,
+                                                modifier = Modifier.size(14.dp),
+                                            )
+                                            Text(
+                                                "Servers",
+                                                color = Color.White,
+                                                fontSize = 11.sp,
+                                                fontWeight = FontWeight.SemiBold,
+                                            )
+                                        }
+                                    }
+                                    IconButton(
+                                        onClick = { fullscreen = !fullscreen },
+                                        modifier = Modifier
+                                            .size(34.dp)
+                                            .clip(CircleShape)
+                                            .background(Color.Black.copy(alpha = 0.56f)),
+                                    ) {
+                                        Icon(
+                                            painter = painterResource(
+                                                if (fullscreen) R.drawable.watch_exit_fullscreen else R.drawable.watch_fullscreen,
+                                            ),
+                                            contentDescription = if (fullscreen) "Exit fullscreen" else "Fullscreen",
+                                            tint = Color.White,
+                                            modifier = Modifier.size(17.dp),
+                                        )
+                                    }
+                                }
+                            }
                         } else {
                             VideoOverlay(
                                 player = engine,
@@ -668,6 +789,7 @@ internal fun WatchScreen(
                         openQueue = { menu = WatchMenu.QUEUE },
                         onCast = { showCastSheet = true },
                         isCasting = outerCastState?.isConnected == true,
+                        onOpenSources = if (source.alternatives.size > 1) { { menu = WatchMenu.SOURCES } } else null,
                     )
                     }
             }

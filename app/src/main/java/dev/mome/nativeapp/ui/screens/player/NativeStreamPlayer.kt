@@ -1,5 +1,6 @@
 package dev.mome.nativeapp.ui.screens
 
+import android.annotation.SuppressLint
 import android.net.Uri
 import android.graphics.Bitmap
 import android.os.Handler
@@ -7,6 +8,20 @@ import android.os.Looper
 import android.view.PixelCopy
 import android.view.TextureView
 import android.view.LayoutInflater
+import android.view.View
+import android.view.ViewGroup
+import android.webkit.WebChromeClient
+import android.webkit.WebResourceError
+import android.webkit.WebResourceRequest
+import android.webkit.WebResourceResponse
+import android.webkit.WebSettings
+import android.webkit.WebView
+import android.webkit.WebViewClient
+import android.widget.FrameLayout
+import androidx.activity.ComponentActivity
+import androidx.activity.compose.LocalActivity
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
 import dev.mome.nativeapp.R
@@ -189,6 +204,189 @@ internal fun NativeStreamPlayer(
             it.applySubtitleStyle(subtitleFontSizeSp, subtitleOpacity, subtitleBottomPadding)
         },
         onRelease = { it.player = null },
+    )
+}
+
+@SuppressLint("SetJavaScriptEnabled")
+@Composable
+internal fun NativeEmbedPlayer(
+    url: String,
+    headers: Map<String, String> = emptyMap(),
+    modifier: Modifier = Modifier,
+    onLoadingChanged: (Boolean) -> Unit = {},
+    onFullscreenToggle: (Boolean) -> Unit = {},
+    onError: (String) -> Unit = {},
+) {
+    val activity = LocalActivity.current as? ComponentActivity
+    val latestLoading = rememberUpdatedState(onLoadingChanged)
+    val latestFullscreen = rememberUpdatedState(onFullscreenToggle)
+    val latestError = rememberUpdatedState(onError)
+    val normalizedHeaders = remember(headers) { headers.toMap() }
+    val primaryHost = remember(url) { runCatching { Uri.parse(url).host.orEmpty().lowercase() }.getOrDefault("") }
+    var webViewRef by remember { mutableStateOf<WebView?>(null) }
+
+    DisposableEffect(activity, webViewRef) {
+        val wv = webViewRef
+        val observer = if (activity != null && wv != null) {
+            LifecycleEventObserver { _, event ->
+                when (event) {
+                    Lifecycle.Event.ON_PAUSE -> wv.onPause()
+                    Lifecycle.Event.ON_RESUME -> wv.onResume()
+                    else -> Unit
+                }
+            }.also { activity.lifecycle.addObserver(it) }
+        } else null
+        onDispose {
+            if (activity != null && observer != null) activity.lifecycle.removeObserver(observer)
+        }
+    }
+
+    AndroidView(
+        modifier = modifier,
+        factory = { viewContext ->
+            val container = FrameLayout(viewContext).apply {
+                setBackgroundColor(android.graphics.Color.BLACK)
+                layoutParams = ViewGroup.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                )
+            }
+            var customView: View? = null
+            var customCallback: WebChromeClient.CustomViewCallback? = null
+
+            val webView = WebView(viewContext).apply {
+                setBackgroundColor(android.graphics.Color.BLACK)
+                isHorizontalScrollBarEnabled = false
+                isVerticalScrollBarEnabled = false
+                settings.apply {
+                    javaScriptEnabled = true
+                    domStorageEnabled = true
+                    mediaPlaybackRequiresUserGesture = false
+                    useWideViewPort = true
+                    loadWithOverviewMode = true
+                    mixedContentMode = WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
+                    setSupportMultipleWindows(false)
+                    javaScriptCanOpenWindowsAutomatically = false
+                    userAgentString =
+                        "Mozilla/5.0 (Linux; Android 13; Mobile) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36"
+                }
+                webChromeClient = object : WebChromeClient() {
+                    override fun getDefaultVideoPoster(): Bitmap =
+                        Bitmap.createBitmap(1, 1, Bitmap.Config.ARGB_8888)
+
+                    override fun onShowCustomView(view: View?, callback: CustomViewCallback?) {
+                        if (view == null) return
+                        if (customView != null) {
+                            callback?.onCustomViewHidden()
+                            return
+                        }
+                        customView = view
+                        customCallback = callback
+                        visibility = View.GONE
+                        container.addView(
+                            view,
+                            FrameLayout.LayoutParams(
+                                ViewGroup.LayoutParams.MATCH_PARENT,
+                                ViewGroup.LayoutParams.MATCH_PARENT,
+                            ),
+                        )
+                        latestFullscreen.value(true)
+                    }
+
+                    override fun onHideCustomView() {
+                        val active = customView ?: return
+                        container.removeView(active)
+                        customView = null
+                        customCallback?.onCustomViewHidden()
+                        customCallback = null
+                        visibility = View.VISIBLE
+                        latestFullscreen.value(false)
+                    }
+                }
+                webViewClient = object : WebViewClient() {
+                    override fun shouldOverrideUrlLoading(view: WebView?, request: WebResourceRequest?): Boolean {
+                        val target = request?.url ?: return false
+                        if (request.isForMainFrame.not()) return false
+                        val scheme = target.scheme.orEmpty().lowercase()
+                        if (scheme !in setOf("http", "https")) return true
+                        val host = target.host.orEmpty().lowercase()
+                        val allowed = primaryHost.isNotBlank() && (
+                            host == primaryHost ||
+                                host.endsWith(".$primaryHost") ||
+                                primaryHost.endsWith(".$host")
+                            )
+                        return !allowed
+                    }
+
+                    override fun onPageStarted(view: WebView?, pageUrl: String?, favicon: Bitmap?) {
+                        latestLoading.value(true)
+                    }
+
+                    override fun onPageFinished(view: WebView?, pageUrl: String?) {
+                        latestLoading.value(false)
+                    }
+
+                    override fun onReceivedError(
+                        view: WebView?,
+                        request: WebResourceRequest?,
+                        error: WebResourceError?,
+                    ) {
+                        if (request?.isForMainFrame == true) {
+                            latestLoading.value(false)
+                            latestError.value(
+                                error?.description?.toString().orEmpty().ifBlank { "Embed player unavailable" },
+                            )
+                        }
+                    }
+
+                    override fun onReceivedHttpError(
+                        view: WebView?,
+                        request: WebResourceRequest?,
+                        errorResponse: WebResourceResponse?,
+                    ) {
+                        val status = errorResponse?.statusCode ?: 0
+                        if (request?.isForMainFrame == true && status >= 400) {
+                            latestLoading.value(false)
+                            latestError.value("Embed returned HTTP $status")
+                        }
+                    }
+                }
+                tag = url to normalizedHeaders
+                if (normalizedHeaders.isNotEmpty()) loadUrl(url, normalizedHeaders) else loadUrl(url)
+            }
+            webViewRef = webView
+            container.tag = webView
+            container.addView(
+                webView,
+                FrameLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                ),
+            )
+            container
+        },
+        update = { container ->
+            val webView = container.tag as? WebView ?: return@AndroidView
+            val targetKey = url to normalizedHeaders
+            if (webView.tag != targetKey) {
+                webView.tag = targetKey
+                if (normalizedHeaders.isNotEmpty()) webView.loadUrl(url, normalizedHeaders)
+                else webView.loadUrl(url)
+            }
+        },
+        onRelease = { container ->
+            val webView = container.tag as? WebView
+            if (webViewRef === webView) webViewRef = null
+            if (webView != null) {
+                webView.stopLoading()
+                webView.webChromeClient = null
+                webView.loadUrl("about:blank")
+                container.removeAllViews()
+                webView.destroy()
+            } else {
+                container.removeAllViews()
+            }
+        },
     )
 }
 
