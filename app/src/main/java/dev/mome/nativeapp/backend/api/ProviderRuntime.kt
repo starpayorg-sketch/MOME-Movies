@@ -383,8 +383,8 @@ internal class ProviderRuntime {
 
     companion object {
         private const val SANDBOX = "https://provider-sandbox.invalid/"
-        private const val URLS_ENDPOINT = "https://raw.githubusercontent.com/Zenda-Cross/vega-providers/refs/heads/main/urls.json"
-        private const val LEGACY_URLS_ENDPOINT = "https://raw.githubusercontent.com/d0x-dev/airflix-providers/refs/heads/main/urls.json"
+        private const val URLS_ENDPOINT = "https://raw.githubusercontent.com/starpayorg-sketch/vega-providers/refs/heads/main/urls.json"
+        private const val LEGACY_URLS_ENDPOINT = "https://raw.githubusercontent.com/starpayorg-sketch/airflix-providers/refs/heads/main/urls.json"
         private const val MAX_PROVIDER_KV_ITEMS = 2048
         private const val MOBILE_USER_AGENT = "Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Mobile Safari/537.36"
     }

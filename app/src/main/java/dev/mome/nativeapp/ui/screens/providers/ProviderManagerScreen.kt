@@ -408,20 +408,24 @@ private fun ProviderRow(
         Modifier.fillMaxWidth().padding(start = 14.dp, end = 4.dp).heightIn(min = 64.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        Box(
-            Modifier.size(40.dp)
-                .clip(MomeCardShape)
-                .background(MomeRaised)
-                .frostGrainOverlay()
-                .chromeHairline(12f),
-            contentAlignment = Alignment.Center,
-        ) {
-            Text(
-                row.displayName.take(1).uppercase(),
-                color = MaterialTheme.colorScheme.primary,
-                fontWeight = FontWeight.Bold,
-            )
-            if (row.icon.isNotBlank()) AsyncImage(row.icon, null, Modifier.fillMaxSize())
+        if (row.icon.isBlank() && (row.value.equals("airflix", true) || row.value.equals("sadify", true))) {
+            SadifyAppBadge(size = 40.dp, cornerRadius = 12.dp)
+        } else {
+            Box(
+                Modifier.size(40.dp)
+                    .clip(MomeCardShape)
+                    .background(MomeRaised)
+                    .frostGrainOverlay()
+                    .chromeHairline(12f),
+                contentAlignment = Alignment.Center,
+            ) {
+                Text(
+                    row.displayName.take(1).uppercase(),
+                    color = MaterialTheme.colorScheme.primary,
+                    fontWeight = FontWeight.Bold,
+                )
+                if (row.icon.isNotBlank()) AsyncImage(row.icon, null, Modifier.fillMaxSize())
+            }
         }
         Column(Modifier.weight(1f).padding(horizontal = 12.dp, vertical = 6.dp)) {
             Text(

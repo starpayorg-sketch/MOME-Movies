@@ -38,7 +38,7 @@ private enum class Page(val title: String, val detail: String, @param:DrawableRe
     Player("Player", "Playback speed and video layout", R.drawable.ic_settings_streaming_quality),
     Subtitles("Subtitle Style", "Caption size, opacity and position", R.drawable.ic_settings_lyrics),
     Preferences("Preferences", "Navigation, privacy and downloads", R.drawable.ic_settings_equalizer),
-    About("About MOME", "Version and project information", R.drawable.ic_settings_about),
+    About("About Sadify", "Version and project information", R.drawable.ic_settings_about),
 }
 
 private val secondary: Color
@@ -327,22 +327,12 @@ internal fun NativeSettings(
                                 .padding(vertical = 18.dp),
                             horizontalAlignment = Alignment.CenterHorizontally,
                         ) {
-                            androidx.compose.foundation.Image(
-                                painter = painterResource(R.drawable.mome_icon),
-                                contentDescription = "MOME Icon",
-                                modifier = Modifier
-                                    .size(84.dp)
-                                    .clip(RoundedCornerShape(22.dp)),
-                            )
+                            SadifyAppBadge(size = 84.dp, cornerRadius = 22.dp)
                             Spacer(Modifier.height(14.dp))
-                            androidx.compose.foundation.Image(
-                                painter = painterResource(R.drawable.mome_typography_logo),
-                                contentDescription = "MOME Logo",
-                                modifier = Modifier.height(36.dp),
-                            )
+                            SadifyBrandLogo(height = 34.dp)
                         }
                         Group("Project") {
-                            Entry("MOME", Page.About.icon, "Native Android · v${BuildConfig.VERSION_NAME} (${BuildConfig.VERSION_CODE})")
+                            Entry("Sadify", Page.About.icon, "Native Android · v${BuildConfig.VERSION_NAME} (${BuildConfig.VERSION_CODE})")
                             Entry("Package", R.drawable.ic_settings_ishare, BuildConfig.APPLICATION_ID)
                             Entry("License", R.drawable.ic_settings_about, "MIT License — Free to copy and modify")
                         }

@@ -83,7 +83,7 @@ private fun httpGet(urlStr: String, headers: Map<String, String> = emptyMap(), t
         connectTimeout = timeoutMs
         readTimeout = timeoutMs
         instanceFollowRedirects = true
-        setRequestProperty("User-Agent", "MOME/1.0 (Android; native; github.com/d0x-dev/MOME)")
+        setRequestProperty("User-Agent", "Sadify/1.0 (Android; native)")
         setRequestProperty("Accept", "application/json, text/plain, */*")
         headers.forEach { (k, v) -> setRequestProperty(k, v) }
     }

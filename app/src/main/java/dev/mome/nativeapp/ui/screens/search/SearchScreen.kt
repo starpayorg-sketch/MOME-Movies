@@ -211,12 +211,22 @@ internal fun SearchScreen(
                             Modifier.weight(1f),
                             style = searchTextStyle.copy(fontSize = 34.sp, fontWeight = FontWeight.Bold, letterSpacing = (-0.5).sp),
                         )
-                        Image(
-                            painterResource(R.drawable.mome_icon),
-                            contentDescription = "Settings",
-                            modifier = Modifier.size(38.dp).clip(CircleShape).pressAction(onClick = onOpenSettings),
-                            contentScale = ContentScale.Crop,
-                        )
+                        Box(
+                            modifier = Modifier
+                                .size(38.dp)
+                                .clip(CircleShape)
+                                .background(Color(0xFF1A1A1A))
+                                .border(0.75.dp, Color.White.copy(alpha = 0.14f), CircleShape)
+                                .pressAction(onClick = onOpenSettings),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Image(
+                                painterResource(R.drawable.ic_launcher_mark),
+                                contentDescription = "Settings",
+                                modifier = Modifier.fillMaxSize(),
+                                contentScale = ContentScale.Fit,
+                            )
+                        }
                     }
                     Spacer(Modifier.height(12.dp))
                 }

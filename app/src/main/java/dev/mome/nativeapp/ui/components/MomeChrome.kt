@@ -87,6 +87,56 @@ import dev.mome.nativeapp.ProviderExtension
 import dev.mome.nativeapp.R
 
 @Composable
+internal fun SadifyAppBadge(
+    size: Dp,
+    cornerRadius: Dp,
+    modifier: Modifier = Modifier,
+) {
+    Box(
+        modifier = modifier
+            .size(size)
+            .clip(RoundedCornerShape(cornerRadius))
+            .background(Color(0xFF1A1A1A))
+            .border(0.75.dp, Color.White.copy(alpha = 0.14f), RoundedCornerShape(cornerRadius)),
+        contentAlignment = Alignment.Center,
+    ) {
+        Image(
+            painter = painterResource(R.drawable.ic_launcher_mark),
+            contentDescription = "Sadify",
+            modifier = Modifier.fillMaxSize(),
+            contentScale = ContentScale.Fit,
+        )
+    }
+}
+
+@Composable
+internal fun SadifyBrandLogo(
+    height: Dp,
+    modifier: Modifier = Modifier,
+    color: Color = MomeOnSurface,
+) {
+    val iconSize = (height.value * 0.92f).dp
+    val corner = (height.value * 0.28f).dp
+    val fontSize = (height.value * 0.70f).sp
+    Row(
+        modifier = modifier,
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        SadifyAppBadge(size = iconSize, cornerRadius = corner)
+        Text(
+            text = "Sadify",
+            color = color,
+            fontSize = fontSize,
+            lineHeight = fontSize,
+            fontWeight = FontWeight.Bold,
+            letterSpacing = (-0.6).sp,
+            maxLines = 1,
+        )
+    }
+}
+
+@Composable
 internal fun MomeNavigationBar(
     selected: String,
     labels: Boolean,
@@ -498,11 +548,9 @@ internal fun ProviderDrawerPanel(
 
                 Column(Modifier.fillMaxSize().statusBarsPadding().navigationBarsPadding()) {
                     Column(Modifier.padding(start = 22.dp, end = 16.dp, top = 20.dp, bottom = 14.dp)) {
-                        Image(
-                            painter = painterResource(R.drawable.mome_typography_logo),
-                            contentDescription = "MOME",
-                            modifier = Modifier.height(34.dp).padding(bottom = 10.dp),
-                            contentScale = ContentScale.Fit,
+                        SadifyBrandLogo(
+                            height = 32.dp,
+                            modifier = Modifier.padding(bottom = 10.dp),
                         )
                         Row(
                             Modifier.fillMaxWidth(),
@@ -564,12 +612,8 @@ internal fun ProviderDrawerPanel(
                                     .padding(horizontal = 14.dp, vertical = 13.dp),
                                 verticalAlignment = Alignment.CenterVertically,
                             ) {
-                                if (provider.value.equals("mome", true) || provider.value.equals("airflix", true)) {
-                                    Image(
-                                        painter = painterResource(R.drawable.mome_icon),
-                                        contentDescription = null,
-                                        modifier = Modifier.size(25.dp).clip(RoundedCornerShape(6.dp)),
-                                    )
+                                if (provider.value.equals("mome", true) || provider.value.equals("airflix", true) || provider.value.equals("sadify", true)) {
+                                    SadifyAppBadge(size = 25.dp, cornerRadius = 6.dp)
                                 } else if (provider.icon.isNotBlank()) {
                                     AsyncImage(provider.icon, provider.displayName, Modifier.size(25.dp).clip(RoundedCornerShape(6.dp)))
                                 } else {
@@ -768,13 +812,9 @@ internal fun HomeActions(
                 size = 44.dp,
                 iconSize = 22.dp,
             )
-            Image(
-                painter = painterResource(R.drawable.mome_typography_logo),
-                contentDescription = "MOME",
-                modifier = Modifier
-                    .align(Alignment.Center)
-                    .height(30.dp),
-                contentScale = ContentScale.Fit,
+            SadifyBrandLogo(
+                height = 30.dp,
+                modifier = Modifier.align(Alignment.Center),
             )
             Row(
                 modifier = Modifier.align(Alignment.CenterEnd),

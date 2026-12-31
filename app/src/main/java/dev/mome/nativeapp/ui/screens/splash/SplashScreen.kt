@@ -337,20 +337,26 @@ internal fun MomeSplashScreen(
         val totalScale = emblemBreathScale.value * exitZoomScale.value
         val iconReveal = ((leg1Progress.value * 0.6f) + (leg2Progress.value * 0.4f)).coerceIn(0f, 1f)
 
-        Image(
-            painter = painterResource(R.drawable.mome_icon),
-            contentDescription = "MOME Icon",
+        Box(
             modifier = Modifier
                 .size(136.dp)
-                .clip(RoundedCornerShape(32.dp))
                 .graphicsLayer {
                     val s = (0.72f + 0.28f * iconReveal) * totalScale
                     scaleX = s
                     scaleY = s
                     alpha = iconReveal * emblemAlpha.value
-                },
-            contentScale = ContentScale.Crop,
-        )
+                }
+                .clip(RoundedCornerShape(32.dp))
+                .background(Color(0xFF1A1A1A)),
+            contentAlignment = Alignment.Center,
+        ) {
+            Image(
+                painter = painterResource(R.drawable.ic_launcher_mark),
+                contentDescription = "Sadify",
+                modifier = Modifier.fillMaxSize(),
+                contentScale = ContentScale.Fit,
+            )
+        }
     }
 }
 

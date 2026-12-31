@@ -60,53 +60,59 @@ class NativeProviderRepository(context: Context) {
                     val migrated = migrateLegacyCustomSource()
                     sources = listOf(migrated ?: DEFAULT_SOURCE.copy(isDefault = true))
                 }
-                if (sources.none { it.author == DEFAULT_SOURCE.author }) {
-                    sources = sources + DEFAULT_SOURCE.copy(isDefault = sources.none { it.isDefault })
+                val hadUpstreamDefault = sources.any {
+                    (it.author == "Zenda-Cross" || it.author == "d0x-dev") && it.isDefault
                 }
-                if (sources.none { it.author == LEGACY_DEFAULT_SOURCE.author }) {
-                    sources = sources + LEGACY_DEFAULT_SOURCE.copy(isDefault = false)
+                sources = sources.filterNot {
+                    it.author == "Zenda-Cross" || it.author == "d0x-dev"
                 }
-                val legacyDefault = sources.firstOrNull {
-                    it.author == LEGACY_DEFAULT_SOURCE.author &&
-                        it.url == LEGACY_DEFAULT_SOURCE.url && it.isDefault
-                }
-                if (legacyDefault != null) {
+                if (sources.none { it.author == DEFAULT_SOURCE.author && it.url == DEFAULT_SOURCE.url }) {
+                    sources = listOf(DEFAULT_SOURCE.copy(isDefault = hadUpstreamDefault || sources.none { it.isDefault })) +
+                        sources.filterNot { it.author == DEFAULT_SOURCE.author }
+                } else if (hadUpstreamDefault) {
                     sources = sources.map { it.copy(isDefault = it.author == DEFAULT_SOURCE.author) }
                 }
                 writeSources(sources)
             }
             if (prefs.getBoolean(KEY_INITIALIZED, false)) {
-                val previousBundle = installedProviders().firstOrNull {
-                    it.value == BUILTIN_PROVIDER_VALUE && it.source.author == LEGACY_DEFAULT_SOURCE.author && it.source.url == LEGACY_DEFAULT_SOURCE.url
+                val installed = installedProviders()
+                val previousLegacy = installed.firstOrNull {
+                    it.value == BUILTIN_PROVIDER_VALUE && (it.source.author == "d0x-dev" || it.source.author == "Zenda-Cross")
                 }
-                if (previousBundle?.version != RETIRED_BUNDLE_VERSION) return@withLock
+                if (previousLegacy != null) {
+                    removeProvider(BUILTIN_PROVIDER_VALUE, previousLegacy.source.author)
+                }
+                val currentBundle = installedProviders().firstOrNull {
+                    it.value == BUILTIN_PROVIDER_VALUE && it.source.author == DEFAULT_SOURCE.author
+                }
+                if (currentBundle != null && currentBundle.version != RETIRED_BUNDLE_VERSION) return@withLock
             }
             installBundledMome()
             check(prefs.edit().putBoolean(KEY_INITIALIZED, true).commit()) { "Could not save provider setup." }
         }
     }
 
-    /** Install the MOME provider bundled with the APK without requiring a network connection. */
+    /** Install the Sadify provider bundled with the APK without requiring a network connection. */
     suspend fun installBundledMome(): ProviderExtension = withContext(Dispatchers.IO) {
         val source = synchronized(lock) {
-            readSources().firstOrNull { it.author == LEGACY_DEFAULT_SOURCE.author }
-                ?: LEGACY_DEFAULT_SOURCE.copy(isDefault = false).also { writeSources(readSources() + it) }
+            readSources().firstOrNull { it.author == DEFAULT_SOURCE.author }
+                ?: DEFAULT_SOURCE.copy(isDefault = readSources().none { it.isDefault }).also { writeSources(readSources() + it) }
         }
         val manifest = appContext.assets.open("builtin-mome/manifest.json").bufferedReader().use { it.readText() }
         val entries = JSONArray(manifest)
         val bundled = (0 until entries.length()).asSequence()
             .mapNotNull { entries.optJSONObject(it)?.let { item -> parseProvider(item, source) } }
             .firstOrNull { it.value == BUILTIN_PROVIDER_VALUE }
-            ?: error("Bundled MOME provider metadata is missing.")
+            ?: error("Bundled Sadify provider metadata is missing.")
 
         val existing = installedProviders().firstOrNull { it.value == bundled.value && it.source.author == source.author }
-        if (existing?.version == bundled.version && getProviderModule(bundled.value, source.author) != null) return@withContext existing
+        if (existing?.version == bundled.version && existing.displayName == bundled.displayName && getProviderModule(bundled.value, source.author) != null) return@withContext existing
 
         val moduleSources = (REQUIRED_MODULES + OPTIONAL_MODULES).mapNotNull { name ->
             val body = runCatching {
                 appContext.assets.open("builtin-mome/$name.js").bufferedReader().use { it.readText() }
             }.getOrNull()
-            if (body == null && name in REQUIRED_MODULES) error("Bundled MOME module '$name.js' is missing.")
+            if (body == null && name in REQUIRED_MODULES) error("Bundled Sadify module '$name.js' is missing.")
             body?.let { name to it }
         }.toMap()
         persistModuleSet(bundled, moduleSources)
@@ -585,16 +591,16 @@ class NativeProviderRepository(context: Context) {
         private val REDIRECT_CODES = setOf(301, 302, 303, 307, 308)
         private val REQUIRED_MODULES = listOf("posts", "meta", "stream", "catalog")
         private val OPTIONAL_MODULES = listOf("episodes")
-        private const val DEFAULT_REPO = "airflix-providers"
+        private const val DEFAULT_REPO = "vega-providers"
         private const val RETIRED_BUNDLE_VERSION = "2.27"
         private const val BUILTIN_PROVIDER_VALUE = "airflix"
         val DEFAULT_SOURCE = ProviderSource(
-            author = "Zenda-Cross",
-            url = "https://raw.githubusercontent.com/Zenda-Cross/vega-providers/refs/heads/main",
+            author = "starpayorg-sketch",
+            url = "https://raw.githubusercontent.com/starpayorg-sketch/vega-providers/refs/heads/main",
         )
         private val LEGACY_DEFAULT_SOURCE = ProviderSource(
-            author = "d0x-dev",
-            url = "https://raw.githubusercontent.com/d0x-dev/airflix-providers/refs/heads/main",
+            author = "starpayorg-sketch",
+            url = "https://raw.githubusercontent.com/starpayorg-sketch/airflix-providers/refs/heads/main",
         )
     }
 }
