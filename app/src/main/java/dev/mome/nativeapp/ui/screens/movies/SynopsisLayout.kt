@@ -93,7 +93,7 @@ import kotlin.math.hypot
 import kotlin.math.roundToInt
 import kotlin.math.sin
 
-internal val LocalSynopsisPlayLauncher = staticCompositionLocalOf<((() -> Unit) -> Unit)> { launch -> launch() }
+internal val LocalSynopsisPlayLauncher = staticCompositionLocalOf<((() -> Unit) -> Unit)> { { launch -> launch() } }
 
 internal data class SynopsisAction(val icon: Int, val label: String, val onClick: () -> Unit)
 

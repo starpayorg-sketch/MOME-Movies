@@ -178,7 +178,7 @@ private object MovieGalleryRepository {
             )
         }
 
-        return dedupFrames(collected, excludeUrls = emptySet()).take(12)
+        return dedupFrames(collected, excluded = emptySet()).take(12)
     }
 
     suspend fun loadProgressiveGallery(

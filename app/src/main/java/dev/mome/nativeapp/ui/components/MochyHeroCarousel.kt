@@ -1311,13 +1311,16 @@ private fun MochyGachaPage(
         }
     }
 
+    var focusPosterBounds by remember { mutableStateOf<Rect?>(null) }
+    var focusCornerDp by remember { mutableFloatStateOf(18f) }
+
     MochyPageWipe(pageOffset = pageOffset, curve = wipeCurve, blur = transitionBlur) {
         BoxWithConstraints(modifier = Modifier.fillMaxSize().pageMediaDrift(pageOffset)) {
             val unit = maxHeight / GachaDesignHeight
             val focus = unit * GachaFocusSize
+            focusCornerDp = (unit * GachaCornerRadius).value
             val coverShape = RoundedCornerShape(unit * GachaCornerRadius)
             val count = candidates.size
-            var focusPosterBounds by remember { mutableStateOf<Rect?>(null) }
 
             Box(
                 modifier = Modifier
@@ -1562,7 +1565,7 @@ private fun MochyGachaPage(
                         haptics.play(MomeHapticCue.PLAY)
                         MomePosterLaunchRegistry.record(
                             rect = focusPosterBounds,
-                            cornerRadiusDp = (unit * GachaCornerRadius).value,
+                            cornerRadiusDp = focusCornerDp,
                             artwork = result!!.imageUrl,
                         )
                         result!!.onOpen()
