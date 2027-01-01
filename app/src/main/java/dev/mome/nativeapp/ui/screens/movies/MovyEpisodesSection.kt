@@ -1,5 +1,6 @@
 package dev.mome.nativeapp.ui.screens
 
+import android.net.Uri
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.animateContentSize
@@ -91,6 +92,11 @@ import dev.mome.nativeapp.MomeFastCache
 import dev.mome.nativeapp.R
 import dev.mome.nativeapp.SavedPlaybackProgress
 import dev.mome.nativeapp.fetchJson
+import dev.mome.nativeapp.fetchJsonArray
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.withTimeoutOrNull
+import java.util.Locale
 
 private const val MOVY_TMDB_KEY = "426a40c5472a731b577da9abc723b103"
 private const val MOVY_TMDB_API = "https://api.themoviedb.org/3"
@@ -110,35 +116,194 @@ internal data class TmdbEpisodeMetadata(
 internal suspend fun fetchTmdbSeasonEpisodes(
     identity: TmdbStoryIdentity,
     seasonNumber: Int,
+    title: String = "",
+    year: String = "",
+    fallbackRuntimeMin: Int = 0,
 ): Map<Int, TmdbEpisodeMetadata> {
     if (seasonNumber <= 0) return emptyMap()
-    val tmdbId = resolveTvTmdbId(identity).takeIf { it.isNotBlank() } ?: return emptyMap()
-    val cacheKey = "season:$tmdbId:$seasonNumber"
-    val rawJson = MomeFastCache.getRawText("tmdb_season", cacheKey, 24L * 60L * 60L * 1000L)
-        ?: runCatching {
-            val res = fetchJson("$MOVY_TMDB_API/tv/$tmdbId/season/$seasonNumber?api_key=$MOVY_TMDB_KEY&language=en-US")
-            res.toString().also { MomeFastCache.putRawText("tmdb_season", cacheKey, it) }
-        }.getOrNull()
-        ?: return emptyMap()
-    return parseTmdbSeasonEpisodes(rawJson)
+    return coroutineScope {
+        val tmdbId = resolveTvTmdbId(identity, title, year).takeIf { it.isNotBlank() }
+
+        val tmdbSeasonDeferred = async {
+            if (tmdbId.isNullOrBlank()) return@async emptyMap()
+            val cacheKey = "season:$tmdbId:$seasonNumber"
+            val rawJson = MomeFastCache.getRawText("tmdb_season", cacheKey, 24L * 60L * 60L * 1000L)
+                ?: withTimeoutOrNull(3_200L) {
+                    runCatching {
+                        val res = fetchJson("$MOVY_TMDB_API/tv/$tmdbId/season/$seasonNumber?api_key=$MOVY_TMDB_KEY&language=en-US")
+                        res.toString().also { MomeFastCache.putRawText("tmdb_season", cacheKey, it) }
+                    }.getOrNull()
+                }
+            if (rawJson.isNullOrBlank()) emptyMap() else parseTmdbSeasonEpisodes(rawJson)
+        }
+
+        val showAvgRuntimeDeferred = async {
+            if (tmdbId.isNullOrBlank()) return@async 0
+            val rtKey = "tv_rt:$tmdbId"
+            val raw = MomeFastCache.getRawText("tmdb_season", rtKey, 7L * 24L * 60L * 60L * 1000L)
+                ?: withTimeoutOrNull(2_400L) {
+                    runCatching {
+                        val res = fetchJson("$MOVY_TMDB_API/tv/$tmdbId?api_key=$MOVY_TMDB_KEY&language=en-US")
+                        res.toString().also { MomeFastCache.putRawText("tmdb_season", rtKey, it) }
+                    }.getOrNull()
+                }
+            val obj = raw?.let { runCatching { org.json.JSONObject(it) }.getOrNull() }
+            val arr = obj?.optJSONArray("episode_run_time")
+            val fromArr = if (arr != null && arr.length() > 0) arr.optInt(0, 0).coerceAtLeast(0) else 0
+            if (fromArr > 0) fromArr else obj?.optInt("last_episode_to_air_runtime", 0)?.coerceAtLeast(0) ?: 0
+        }
+
+        val tmdbMap = tmdbSeasonDeferred.await()
+        val needsBackup = tmdbMap.isEmpty() ||
+            tmdbMap.values.any { it.stillUrl.isBlank() || it.runtimeMin <= 0 }
+
+        val tvmazeMap = if (needsBackup && (title.isNotBlank() || identity.imdbId.isNotBlank())) {
+            withTimeoutOrNull(2_800L) {
+                fetchTvMazeSeasonEpisodes(
+                    imdbId = identity.imdbId,
+                    title = title,
+                    seasonNumber = seasonNumber,
+                )
+            }.orEmpty()
+        } else emptyMap()
+
+        val defaultRt = listOf(
+            showAvgRuntimeDeferred.await(),
+            fallbackRuntimeMin,
+            tvmazeMap.values.firstOrNull { it.runtimeMin > 0 }?.runtimeMin ?: 0,
+            tmdbMap.values.firstOrNull { it.runtimeMin > 0 }?.runtimeMin ?: 0,
+        ).firstOrNull { it > 0 } ?: 0
+
+        if (tmdbMap.isEmpty() && tvmazeMap.isEmpty()) return@coroutineScope emptyMap()
+
+        val allNumbers = (tmdbMap.keys + tvmazeMap.keys).distinct().sorted()
+        val merged = LinkedHashMap<Int, TmdbEpisodeMetadata>(allNumbers.size)
+        for (epNum in allNumbers) {
+            val tm = tmdbMap[epNum]
+            val mz = tvmazeMap[epNum]
+            val resolvedName = tm?.name?.takeIf(String::isNotBlank) ?: mz?.name.orEmpty()
+            val resolvedOverview = tm?.overview?.takeIf(String::isNotBlank) ?: mz?.overview.orEmpty()
+            val resolvedStill = tm?.stillUrl?.takeIf(String::isNotBlank) ?: mz?.stillUrl.orEmpty()
+            val resolvedRt = when {
+                (tm?.runtimeMin ?: 0) > 0 -> tm!!.runtimeMin
+                (mz?.runtimeMin ?: 0) > 0 -> mz!!.runtimeMin
+                else -> defaultRt
+            }
+            val resolvedVote = when {
+                (tm?.voteAverage ?: 0.0) > 0.0 -> tm!!.voteAverage
+                else -> mz?.voteAverage ?: 0.0
+            }
+            merged[epNum] = TmdbEpisodeMetadata(
+                episodeNumber = epNum,
+                name = resolvedName,
+                overview = resolvedOverview,
+                stillUrl = resolvedStill,
+                runtimeMin = resolvedRt,
+                voteAverage = resolvedVote,
+            )
+        }
+        merged
+    }
 }
 
-private suspend fun resolveTvTmdbId(identity: TmdbStoryIdentity): String {
+private suspend fun resolveTvTmdbId(
+    identity: TmdbStoryIdentity,
+    title: String = "",
+    year: String = "",
+): String {
     identity.tmdbId.toLongOrNull()?.takeIf { it > 0L }?.let { return it.toString() }
     val imdb = identity.imdbId.trim()
-    if (!Regex("^tt\\d+$", RegexOption.IGNORE_CASE).matches(imdb)) return ""
-    val findKey = "find_tv:$imdb"
-    val cached = MomeFastCache.getRawText("tmdb_season", findKey, 7L * 24L * 60L * 60L * 1000L)
-    val obj = cached?.let { runCatching { org.json.JSONObject(it) }.getOrNull() }
-        ?: runCatching {
-            val res = fetchJson("$MOVY_TMDB_API/find/$imdb?api_key=$MOVY_TMDB_KEY&external_source=imdb_id&language=en-US")
-            res.also { MomeFastCache.putRawText("tmdb_season", findKey, it.toString()) }
-        }.getOrNull()
-        ?: return ""
-    val tvMatch = obj.optJSONArray("tv_results")?.optJSONObject(0)
-        ?: obj.optJSONArray("movie_results")?.optJSONObject(0)
-        ?: return ""
-    return tvMatch.optLong("id", 0L).takeIf { it > 0L }?.toString().orEmpty()
+    if (Regex("^tt\\d+$", RegexOption.IGNORE_CASE).matches(imdb)) {
+        val findKey = "find_tv:$imdb"
+        val cached = MomeFastCache.getRawText("tmdb_season", findKey, 7L * 24L * 60L * 60L * 1000L)
+        val obj = cached?.let { runCatching { org.json.JSONObject(it) }.getOrNull() }
+            ?: withTimeoutOrNull(2_400L) {
+                runCatching {
+                    val res = fetchJson("$MOVY_TMDB_API/find/$imdb?api_key=$MOVY_TMDB_KEY&external_source=imdb_id&language=en-US")
+                    res.also { MomeFastCache.putRawText("tmdb_season", findKey, it.toString()) }
+                }.getOrNull()
+            }
+        val tvMatch = obj?.optJSONArray("tv_results")?.optJSONObject(0)
+            ?: obj?.optJSONArray("movie_results")?.optJSONObject(0)
+        val byImdb = tvMatch?.optLong("id", 0L)?.takeIf { it > 0L }?.toString().orEmpty()
+        if (byImdb.isNotBlank()) return byImdb
+    }
+
+    val cleanTitle = title.replace(Regex("""\((?:19|20)\d{2}\)"""), "")
+        .replace(Regex("""(?i)\b(?:season|part|vol\.?)\s*\d+\b"""), "")
+        .trim()
+    if (cleanTitle.isBlank()) return ""
+    val yearHint = Regex("""\b((?:19|20)\d{2})\b""").find(year.ifBlank { title })?.groupValues?.getOrNull(1).orEmpty()
+    val qKey = "find_tv_q:${cleanTitle.lowercase(Locale.ROOT)}:$yearHint"
+    val cachedSearch = MomeFastCache.getRawText("tmdb_season", qKey, 7L * 24L * 60L * 60L * 1000L)
+    val searchObj = cachedSearch?.let { runCatching { org.json.JSONObject(it) }.getOrNull() }
+        ?: withTimeoutOrNull(2_600L) {
+            runCatching {
+                val res = fetchJson("$MOVY_TMDB_API/search/tv?api_key=$MOVY_TMDB_KEY&query=${Uri.encode(cleanTitle)}&language=en-US")
+                res.also { MomeFastCache.putRawText("tmdb_season", qKey, it.toString()) }
+            }.getOrNull()
+        }
+    val rows = searchObj?.optJSONArray("results") ?: return ""
+    if (rows.length() == 0) return ""
+    val match = (0 until rows.length()).mapNotNull { rows.optJSONObject(it) }
+        .firstOrNull { item ->
+            if (yearHint.isBlank()) true
+            else item.optString("first_air_date").startsWith(yearHint)
+        } ?: rows.optJSONObject(0)
+    return match?.optLong("id", 0L)?.takeIf { it > 0L }?.toString().orEmpty()
+}
+
+private suspend fun fetchTvMazeSeasonEpisodes(
+    imdbId: String,
+    title: String,
+    seasonNumber: Int,
+): Map<Int, TmdbEpisodeMetadata> {
+    val showKey = "tvmaze:${imdbId.trim()}:${title.trim().lowercase(Locale.ROOT)}"
+    val cachedJson = MomeFastCache.getRawText("tmdb_season", showKey, 7L * 24L * 60L * 60L * 1000L)
+    val episodesArray: org.json.JSONArray = if (!cachedJson.isNullOrBlank()) {
+        runCatching { org.json.JSONArray(cachedJson) }.getOrNull() ?: return emptyMap()
+    } else {
+        val showObj = if (Regex("^tt\\d+$", RegexOption.IGNORE_CASE).matches(imdbId.trim())) {
+            runCatching { fetchJson("https://api.tvmaze.com/lookup/shows?imdb=${Uri.encode(imdbId.trim())}") }.getOrNull()
+        } else null
+        val resolvedShow = showObj ?: runCatching {
+            val clean = title.replace(Regex("""\((?:19|20)\d{2}\)"""), "").trim()
+            if (clean.isBlank()) null
+            else fetchJson("https://api.tvmaze.com/singlesearch/shows?q=${Uri.encode(clean)}")
+        }.getOrNull() ?: return emptyMap()
+        val showId = resolvedShow.optLong("id", 0L)
+        if (showId <= 0L) return emptyMap()
+        val eps = runCatching { fetchJsonArray("https://api.tvmaze.com/shows/$showId/episodes") }.getOrNull()
+            ?: return emptyMap()
+        MomeFastCache.putRawText("tmdb_season", showKey, eps.toString())
+        eps
+    }
+
+    val exactSeason = LinkedHashMap<Int, TmdbEpisodeMetadata>()
+    val firstSeasonFallback = LinkedHashMap<Int, TmdbEpisodeMetadata>()
+    for (i in 0 until episodesArray.length()) {
+        val ep = episodesArray.optJSONObject(i) ?: continue
+        val epSeason = ep.optInt("season", 1)
+        val num = ep.optInt("number", 0)
+        if (num <= 0) continue
+        val img = ep.optJSONObject("image")?.let {
+            it.optString("medium").takeIf { u -> u.startsWith("http") }
+                ?: it.optString("original").takeIf { u -> u.startsWith("http") }
+        }.orEmpty().replaceFirst("http://", "https://")
+        val overview = ep.optString("summary").replace(Regex("<[^>]*>"), "").trim()
+        val item = TmdbEpisodeMetadata(
+            episodeNumber = num,
+            name = ep.optString("name").takeUnless { it == "null" }.orEmpty(),
+            overview = overview,
+            stillUrl = img,
+            runtimeMin = ep.optInt("runtime", 0).coerceAtLeast(0),
+            voteAverage = ep.optJSONObject("rating")?.optDouble("average", 0.0)
+                ?.takeIf { !it.isNaN() } ?: 0.0,
+        )
+        if (epSeason == seasonNumber) exactSeason[num] = item
+        if (epSeason == 1) firstSeasonFallback[num] = item
+    }
+    return exactSeason.ifEmpty { if (seasonNumber == 1) firstSeasonFallback else emptyMap() }
 }
 
 private fun parseTmdbSeasonEpisodes(rawJson: String): Map<Int, TmdbEpisodeMetadata> = runCatching {
@@ -508,8 +673,22 @@ private fun formatMovyRuntime(minutes: Int): String? {
     return when {
         h > 0 && m > 0 -> "${h}h ${m}m"
         h > 0 -> "${h}h"
-        else -> "${m} min"
+        else -> "${m}m"
     }
+}
+
+private fun formatEpisodeClockStamp(saved: SavedPlaybackProgress?, runtimeMinutes: Int): String? {
+    if (saved != null && saved.positionMs > 0L && saved.durationMs > 0L) {
+        fun fmt(ms: Long): String {
+            val sec = (ms / 1000L).coerceAtLeast(0L)
+            val h = sec / 3600L
+            val m = (sec % 3600L) / 60L
+            val s = sec % 60L
+            return if (h > 0L) "%d:%02d:%02d".format(h, m, s) else "%d:%02d".format(m, s)
+        }
+        return "${fmt(saved.positionMs)} / ${fmt(saved.durationMs)}"
+    }
+    return formatMovyRuntime(runtimeMinutes)
 }
 
 private fun computeEpisodeProgressState(saved: SavedPlaybackProgress?): Pair<Float, Boolean> {
@@ -534,6 +713,7 @@ internal fun MovyEpisodeListRow(
     onToggleExpand: () -> Unit,
     onPlay: () -> Unit,
     onDownload: () -> Unit,
+    fallbackRuntimeMin: Int = 0,
     modifier: Modifier = Modifier,
 ) {
     val context = LocalContext.current
@@ -548,15 +728,29 @@ internal fun MovyEpisodeListRow(
     val displayOverview = remember(target.description, tmdbMeta) {
         cleanMediaLabel(target.description, "").ifBlank { tmdbMeta?.overview.orEmpty() }
     }
-    val stillUrl = remember(target.image, tmdbMeta, fallbackArtwork) {
-        target.image.takeIf { it.isNotBlank() && it != fallbackArtwork }
-            ?: tmdbMeta?.stillUrl?.takeIf { it.isNotBlank() }
-            ?: target.image.ifBlank { fallbackArtwork }
+    val imageCandidates = remember(target.image, tmdbMeta?.stillUrl, fallbackArtwork) {
+        listOf(
+            target.image.takeIf { it.isNotBlank() && it != fallbackArtwork }.orEmpty(),
+            tmdbMeta?.stillUrl.orEmpty(),
+            target.image,
+            fallbackArtwork,
+        )
+            .map { it.trim().replaceFirst("http://", "https://") }
+            .filter { it.startsWith("https://") }
+            .distinct()
     }
+    var candidateIdx by remember(imageCandidates) { mutableIntStateOf(0) }
+    var imageExhausted by remember(imageCandidates) { mutableStateOf(false) }
+    val activeStillUrl = if (imageExhausted) "" else imageCandidates.getOrNull(candidateIdx).orEmpty()
+
     val metaRaw = "$groupQuality ${target.title} ${target.directMedia?.label.orEmpty()}"
     val qualityBadge = extractQualityTier(metaRaw).takeIf { it.isNotBlank() }
     val sizeBadge = extractFileSizeTag(metaRaw)
     val (progressFrac, finished) = remember(savedProgress) { computeEpisodeProgressState(savedProgress) }
+    val effectiveRuntimeMin = (tmdbMeta?.runtimeMin ?: 0).takeIf { it > 0 } ?: fallbackRuntimeMin
+    val durationText = remember(savedProgress, effectiveRuntimeMin, target.durationLabel) {
+        formatEpisodeClockStamp(savedProgress, effectiveRuntimeMin) ?: target.durationLabel.takeIf { it.isNotBlank() }
+    }
 
     val rowBg by animateColorAsState(
         targetValue = when {
@@ -575,19 +769,20 @@ internal fun MovyEpisodeListRow(
         animationSpec = tween(200),
         label = "movyEpChev",
     )
-    val request = remember(stillUrl, context) {
-        ImageRequest.Builder(context)
-            .data(stillUrl)
-            .size(420, 240)
-            .crossfade(140)
-            .build()
+    val request = remember(activeStillUrl, context) {
+        activeStillUrl.takeIf { it.isNotBlank() }?.let { url ->
+            ImageRequest.Builder(context)
+                .data(url)
+                .size(420, 240)
+                .crossfade(140)
+                .build()
+        }
     }
 
-    val facts = remember(episodeNumber, tmdbMeta, target.durationLabel, qualityBadge, sizeBadge) {
+    val facts = remember(episodeNumber, tmdbMeta, durationText, qualityBadge, sizeBadge) {
         buildList {
             add("Episode $episodeNumber")
-            val dur = tmdbMeta?.runtimeMin?.let(::formatMovyRuntime) ?: target.durationLabel.takeIf { it.isNotBlank() }
-            if (!dur.isNullOrBlank()) add(dur)
+            if (!durationText.isNullOrBlank()) add(durationText)
             if ((tmdbMeta?.voteAverage ?: 0.0) > 0.0) {
                 add("★ ${"%.1f".format(tmdbMeta!!.voteAverage)}")
             } else if (qualityBadge != null) {
@@ -627,12 +822,16 @@ internal fun MovyEpisodeListRow(
                     .fillMaxHeight()
                     .align(Alignment.CenterStart),
             ) {
-                if (stillUrl.isNotBlank()) {
+                if (request != null) {
                     AsyncImage(
                         model = request,
                         contentDescription = null,
                         contentScale = ContentScale.Crop,
                         alpha = if (finished) 0.40f else 1f,
+                        onError = {
+                            if (candidateIdx + 1 < imageCandidates.size) candidateIdx++
+                            else imageExhausted = true
+                        },
                         modifier = Modifier
                             .fillMaxSize()
                             .graphicsLayer(compositingStrategy = CompositingStrategy.Offscreen)
@@ -647,6 +846,41 @@ internal fun MovyEpisodeListRow(
                                     blendMode = BlendMode.DstIn,
                                 )
                             },
+                    )
+                } else {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .background(
+                                Brush.linearGradient(
+                                    colors = listOf(
+                                        (palette?.accent ?: MomeButtonTint).copy(alpha = 0.24f),
+                                        Color(0xFF14161D),
+                                    ),
+                                ),
+                            ),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Text(
+                            text = "EP ${episodeNumber.toString().padStart(2, '0')}",
+                            color = Color.White.copy(alpha = 0.72f),
+                            fontSize = 13.sp,
+                            fontWeight = FontWeight.Bold,
+                        )
+                    }
+                }
+                if (!durationText.isNullOrBlank()) {
+                    Text(
+                        text = durationText,
+                        color = Color.White,
+                        fontSize = 9.5.sp,
+                        fontWeight = FontWeight.Bold,
+                        modifier = Modifier
+                            .align(Alignment.BottomStart)
+                            .padding(start = 8.dp, bottom = if (progressFrac > 0f && !finished) 8.dp else 7.dp)
+                            .clip(RoundedCornerShape(5.dp))
+                            .background(Color.Black.copy(alpha = 0.70f))
+                            .padding(horizontal = 5.dp, vertical = 2.dp),
                     )
                 }
                 if (finished) {
@@ -835,6 +1069,7 @@ internal fun MovyEpisodeCardItem(
     savedProgress: SavedPlaybackProgress?,
     onPlay: () -> Unit,
     onDownload: () -> Unit,
+    fallbackRuntimeMin: Int = 0,
     modifier: Modifier = Modifier,
 ) {
     val context = LocalContext.current
@@ -849,21 +1084,36 @@ internal fun MovyEpisodeCardItem(
     val displayOverview = remember(target.description, tmdbMeta) {
         cleanMediaLabel(target.description, "").ifBlank { tmdbMeta?.overview.orEmpty() }
     }
-    val stillUrl = remember(target.image, tmdbMeta, fallbackArtwork) {
-        target.image.takeIf { it.isNotBlank() && it != fallbackArtwork }
-            ?: tmdbMeta?.stillUrl?.takeIf { it.isNotBlank() }
-            ?: target.image.ifBlank { fallbackArtwork }
+    val imageCandidates = remember(target.image, tmdbMeta?.stillUrl, fallbackArtwork) {
+        listOf(
+            target.image.takeIf { it.isNotBlank() && it != fallbackArtwork }.orEmpty(),
+            tmdbMeta?.stillUrl.orEmpty(),
+            target.image,
+            fallbackArtwork,
+        )
+            .map { it.trim().replaceFirst("http://", "https://") }
+            .filter { it.startsWith("https://") }
+            .distinct()
     }
+    var candidateIdx by remember(imageCandidates) { mutableIntStateOf(0) }
+    var imageExhausted by remember(imageCandidates) { mutableStateOf(false) }
+    val activeStillUrl = if (imageExhausted) "" else imageCandidates.getOrNull(candidateIdx).orEmpty()
+
     val (progressFrac, finished) = remember(savedProgress) { computeEpisodeProgressState(savedProgress) }
-    val dur = tmdbMeta?.runtimeMin?.let(::formatMovyRuntime) ?: target.durationLabel.takeIf { it.isNotBlank() }
+    val effectiveRuntimeMin = (tmdbMeta?.runtimeMin ?: 0).takeIf { it > 0 } ?: fallbackRuntimeMin
+    val dur = remember(savedProgress, effectiveRuntimeMin, target.durationLabel) {
+        formatEpisodeClockStamp(savedProgress, effectiveRuntimeMin) ?: target.durationLabel.takeIf { it.isNotBlank() }
+    }
     val rating = tmdbMeta?.voteAverage?.takeIf { it > 0.0 }?.let { "%.1f".format(it) }
 
-    val request = remember(stillUrl, context) {
-        ImageRequest.Builder(context)
-            .data(stillUrl)
-            .size(640, 360)
-            .crossfade(140)
-            .build()
+    val request = remember(activeStillUrl, context) {
+        activeStillUrl.takeIf { it.isNotBlank() }?.let { url ->
+            ImageRequest.Builder(context)
+                .data(url)
+                .size(640, 360)
+                .crossfade(140)
+                .build()
+        }
     }
 
     val portalLauncher = LocalSynopsisPlayLauncher.current
@@ -885,14 +1135,39 @@ internal fun MovyEpisodeCardItem(
                 portalLauncher { onPlay() }
             },
     ) {
-        if (stillUrl.isNotBlank()) {
+        if (request != null) {
             AsyncImage(
                 model = request,
                 contentDescription = displayTitle,
                 contentScale = ContentScale.Crop,
                 alpha = if (finished) 0.45f else 0.88f,
+                onError = {
+                    if (candidateIdx + 1 < imageCandidates.size) candidateIdx++
+                    else imageExhausted = true
+                },
                 modifier = Modifier.fillMaxSize(),
             )
+        } else {
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .background(
+                        Brush.linearGradient(
+                            colors = listOf(
+                                (palette?.accent ?: MomeButtonTint).copy(alpha = 0.24f),
+                                Color(0xFF11131A),
+                            ),
+                        ),
+                    ),
+                contentAlignment = Alignment.Center,
+            ) {
+                Text(
+                    text = "EP ${episodeNumber.toString().padStart(2, '0')}",
+                    color = Color.White.copy(alpha = 0.65f),
+                    fontSize = 18.sp,
+                    fontWeight = FontWeight.Bold,
+                )
+            }
         }
         Box(
             modifier = Modifier
@@ -908,11 +1183,27 @@ internal fun MovyEpisodeCardItem(
                 ),
         )
 
+        if (!dur.isNullOrBlank()) {
+            Text(
+                text = dur,
+                color = Color.White,
+                fontSize = 10.sp,
+                fontWeight = FontWeight.Bold,
+                modifier = Modifier
+                    .align(Alignment.TopStart)
+                    .padding(10.dp)
+                    .clip(RoundedCornerShape(6.dp))
+                    .background(Color.Black.copy(alpha = 0.66f))
+                    .border(0.5.dp, Color.White.copy(alpha = 0.16f), RoundedCornerShape(6.dp))
+                    .padding(horizontal = 7.dp, vertical = 3.dp),
+            )
+        }
+
         if (finished) {
             Box(
                 modifier = Modifier
                     .align(Alignment.TopStart)
-                    .padding(10.dp)
+                    .padding(start = if (!dur.isNullOrBlank()) 72.dp else 10.dp, top = 10.dp)
                     .size(22.dp)
                     .clip(CircleShape)
                     .background(Color.White),
@@ -1076,6 +1367,7 @@ internal fun MovyEpisodeCardsCarousel(
     progressForLink: (String) -> SavedPlaybackProgress?,
     onPlay: (StreamTarget) -> Unit,
     onDownload: (StreamTarget) -> Unit,
+    fallbackRuntimeMin: Int = 0,
     modifier: Modifier = Modifier,
 ) {
     LazyRow(
@@ -1099,6 +1391,7 @@ internal fun MovyEpisodeCardsCarousel(
                 savedProgress = progressForLink(target.link),
                 onPlay = { onPlay(target) },
                 onDownload = { onDownload(target) },
+                fallbackRuntimeMin = fallbackRuntimeMin,
             )
         }
     }

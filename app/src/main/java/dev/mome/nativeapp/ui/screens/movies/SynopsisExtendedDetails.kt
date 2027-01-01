@@ -2,6 +2,9 @@ package dev.mome.nativeapp.ui.screens
 
 import android.net.Uri
 import android.util.LruCache
+import android.webkit.WebChromeClient
+import android.webkit.WebView
+import android.webkit.WebViewClient
 import androidx.compose.animation.animateContentSize
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.tween
@@ -9,6 +12,7 @@ import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
@@ -26,12 +30,22 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.toArgb
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalUriHandler
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.viewinterop.AndroidView
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
+import androidx.compose.ui.window.DialogWindowProvider
+import androidx.core.view.WindowCompat
+import androidx.core.view.WindowInsetsControllerCompat
+import coil.compose.AsyncImage
 import dev.mome.nativeapp.MomeFastCache
 import dev.mome.nativeapp.Movie
 import dev.mome.nativeapp.R
@@ -76,8 +90,14 @@ internal data class ExtendedDetails(
     val simklSlug: String = "",
     val logoUrl: String = "",
     val trailerUrl: String = "",
+    val trailerName: String = "",
+    val tagline: String = "",
+    val runtimeMinutes: Int = 0,
     val status: String = "",
 )
+
+private const val EXT_TMDB_KEY = "426a40c5472a731b577da9abc723b103"
+private const val EXT_TMDB_API = "https://api.themoviedb.org/3"
 
 private object ExtendedDetailsCache {
     val cache = LruCache<String, ExtendedDetails>(128)
@@ -136,6 +156,9 @@ private fun ExtendedDetails.toCacheJson(): JSONObject = JSONObject()
     .put("simklSlug", simklSlug)
     .put("logoUrl", logoUrl)
     .put("trailerUrl", trailerUrl)
+    .put("trailerName", trailerName)
+    .put("tagline", tagline)
+    .put("runtimeMinutes", runtimeMinutes)
     .put("status", status)
 
 private fun parseExtendedCacheJson(raw: String): ExtendedDetails? = runCatching {
@@ -181,6 +204,9 @@ private fun parseExtendedCacheJson(raw: String): ExtendedDetails? = runCatching 
         simklSlug = obj.optString("simklSlug"),
         logoUrl = obj.optString("logoUrl"),
         trailerUrl = obj.optString("trailerUrl"),
+        trailerName = obj.optString("trailerName"),
+        tagline = obj.optString("tagline"),
+        runtimeMinutes = obj.optInt("runtimeMinutes", 0),
         status = obj.optString("status"),
     )
 }.getOrNull()
@@ -302,11 +328,34 @@ internal suspend fun fetchExtendedMovieDetails(
             }
         }
 
+        val tmdbVideoDeferred = async {
+            withTimeoutOrNull(2_400L) {
+                val tmdbMedia = if (isSeries) "tv" else "movie"
+                var resolvedTmdb = ""
+                if (resolvedImdbId != null) {
+                    val f = httpGet("$EXT_TMDB_API/find/$resolvedImdbId?api_key=$EXT_TMDB_KEY&external_source=imdb_id&language=en-US", timeoutMs = 2_000)
+                        ?.let { runCatching { JSONObject(it) }.getOrNull() }
+                    resolvedTmdb = (f?.optJSONArray(if (isSeries) "tv_results" else "movie_results")?.optJSONObject(0)
+                        ?: f?.optJSONArray(if (isSeries) "movie_results" else "tv_results")?.optJSONObject(0))
+                        ?.optString("id").orEmpty()
+                }
+                if (resolvedTmdb.isBlank() && cleanTitle.isNotBlank()) {
+                    val s = httpGet("$EXT_TMDB_API/search/$tmdbMedia?api_key=$EXT_TMDB_KEY&query=${Uri.encode(cleanTitle)}&language=en-US", timeoutMs = 2_000)
+                        ?.let { runCatching { JSONObject(it).optJSONArray("results")?.optJSONObject(0) }.getOrNull() }
+                    resolvedTmdb = s?.optString("id").orEmpty()
+                }
+                if (resolvedTmdb.isBlank()) return@withTimeoutOrNull null
+                httpGet("$EXT_TMDB_API/$tmdbMedia/$resolvedTmdb?api_key=$EXT_TMDB_KEY&language=en-US&append_to_response=videos", timeoutMs = 2_200)
+                    ?.let { runCatching { JSONObject(it) }.getOrNull() }
+            }
+        }
+
         val simkl = simklDeferred.await()
         val wiki = wikiDeferred.await()
         val justWatch = justWatchDeferred.await()
         val cinemeta = cinemetaDeferred.await()
         val tvmaze = tvmazeDeferred.await()
+        val tmdbMeta = tmdbVideoDeferred.await()
 
         // Extract metadata fields
         val director = simkl?.optString("director").orEmpty()
@@ -409,13 +458,40 @@ internal suspend fun fetchExtendedMovieDetails(
         ).firstOrNull() ?: ""
 
         val logoUrl = cinemeta?.optString("logo").orEmpty().takeUnless { it == "null" || it.isBlank() }.orEmpty()
-        val trailerUrl = cinemeta?.optJSONArray("trailers")?.optJSONObject(0)?.optString("source").orEmpty()
+        val tmdbVideos = tmdbMeta?.optJSONObject("videos")?.optJSONArray("results")
+        val pickedTmdbVideo = tmdbVideos?.let { arr ->
+            val items = (0 until arr.length()).mapNotNull { arr.optJSONObject(it) }
+                .filter { it.optString("site").equals("YouTube", true) && it.optString("key").isNotBlank() }
+            items.firstOrNull { it.optString("type") == "Trailer" && it.optBoolean("official") }
+                ?: items.firstOrNull { it.optString("type") == "Trailer" }
+                ?: items.firstOrNull { it.optString("type") == "Teaser" }
+                ?: items.firstOrNull()
+        }
+        val rawTrailer = cinemeta?.optJSONArray("trailers")?.optJSONObject(0)?.optString("source").orEmpty()
             .ifBlank { simkl?.optJSONArray("trailers")?.optJSONObject(0)?.optString("youtube")?.let { "https://www.youtube.com/watch?v=$it" }.orEmpty() }
+        val trailerUrl = if (rawTrailer.isNotBlank() && !rawTrailer.startsWith("http")) {
+            "https://www.youtube.com/watch?v=$rawTrailer"
+        } else {
+            rawTrailer.ifBlank {
+                pickedTmdbVideo?.optString("key")?.takeIf(String::isNotBlank)?.let { "https://www.youtube.com/watch?v=$it" }.orEmpty()
+            }
+        }
+        val trailerName = pickedTmdbVideo?.optString("name")?.takeUnless { it == "null" }.orEmpty()
+        val tagline = tmdbMeta?.optString("tagline")?.takeUnless { it == "null" }.orEmpty()
+            .ifBlank { simkl?.optString("tagline")?.takeUnless { it == "null" }.orEmpty() }
 
         val status = simkl?.optString("status").orEmpty()
             .ifBlank { tvmaze?.optString("status").orEmpty() }
+            .ifBlank { tmdbMeta?.optString("status")?.takeUnless { it == "null" }.orEmpty() }
 
-        val tmdbId = simkl?.optJSONObject("ids")?.optString("tmdb").orEmpty()
+        val tmdbId = simkl?.optJSONObject("ids")?.optString("tmdb")?.takeIf { it.isNotBlank() }
+            ?: tmdbMeta?.optLong("id", 0L)?.takeIf { it > 0L }?.toString().orEmpty()
+        val tmdbRuntimeFallback = if (isSeries) {
+            tmdbMeta?.optJSONArray("episode_run_time")?.optInt(0, 0)?.takeIf { it > 0 } ?: 0
+        } else {
+            tmdbMeta?.optInt("runtime", 0)?.takeIf { it > 0 } ?: 0
+        }
+        val effectiveMinutes = if (runtimeMinutes > 0) runtimeMinutes else tmdbRuntimeFallback
         val simklSlug = simkl?.optJSONObject("ids")?.optString("slug").orEmpty()
 
         val result = ExtendedDetails(
@@ -429,7 +505,7 @@ internal suspend fun fetchExtendedMovieDetails(
             studio = studio,
             network = network,
             certification = certification,
-            runtime = runtimeStr,
+            runtime = runtimeStr.ifBlank { formatRuntime(effectiveMinutes) },
             budget = budget,
             revenue = revenue,
             country = country,
@@ -448,6 +524,9 @@ internal suspend fun fetchExtendedMovieDetails(
             simklSlug = simklSlug,
             logoUrl = logoUrl,
             trailerUrl = trailerUrl,
+            trailerName = trailerName,
+            tagline = tagline,
+            runtimeMinutes = effectiveMinutes,
             status = status,
         )
 
@@ -465,6 +544,7 @@ internal fun SynopsisExtendedDetails(
     year: String?,
     overview: String,
     palette: SynopsisPalette,
+    backdropHint: String = "",
     trailerUrl: String? = null,
     onTrailerPlay: ((String) -> Unit)? = null,
     onLogo: ((String?) -> Unit)? = null,
@@ -513,15 +593,26 @@ internal fun SynopsisExtendedDetails(
         // 1. Highlight Stats Chips (Rating, Tomato, Runtime, Age Rating, Year, Status)
         StatChipsRow(current = current, year = year, palette = palette)
 
-        // 2. About section with expandable description
+        // 2. Editorial Synopsis / Storyline card with optional tagline
         if (activeOverview.isNotBlank()) {
-            SynopsisAbout(activeOverview, palette)
+            SynopsisAbout(
+                description = activeOverview,
+                palette = palette,
+                tagline = current?.tagline.orEmpty(),
+            )
         }
 
-        // Trailer pill if present
+        // 3. Creative Cinema Trailer Showcase + built-in YouTube Theater sheet
         val effectiveTrailer = trailerUrl?.takeIf { it.isNotBlank() } ?: current?.trailerUrl?.takeIf { it.isNotBlank() }
         if (effectiveTrailer != null) {
-            TrailerPillButton(effectiveTrailer, palette, onTrailerPlay)
+            CinemaTrailerShowcase(
+                title = title,
+                trailerUrl = effectiveTrailer,
+                trailerName = current?.trailerName.orEmpty(),
+                backdropHint = backdropHint,
+                palette = palette,
+                onDirectPlay = onTrailerPlay,
+            )
         }
 
         if (showExtendedSections) {
@@ -704,33 +795,296 @@ private fun StatChipsRow(
     }
 }
 
+private fun extractYouTubeKey(url: String): String? {
+    val clean = url.trim()
+    Regex("""(?:youtube\.com/watch\?.*?[&?]v=|youtu\.be/|youtube\.com/embed/|youtube\.com/shorts/)([A-Za-z0-9_-]{6,})""")
+        .find(clean)?.groupValues?.getOrNull(1)?.let { return it }
+    return clean.takeIf { Regex("""^[A-Za-z0-9_-]{11}$""").matches(it) }
+}
+
 @Composable
-private fun TrailerPillButton(
+private fun CinemaTrailerShowcase(
+    title: String,
     trailerUrl: String,
+    trailerName: String,
+    backdropHint: String,
     palette: SynopsisPalette,
-    onTrailerPlay: ((String) -> Unit)?,
+    onDirectPlay: ((String) -> Unit)?,
 ) {
     val uriHandler = LocalUriHandler.current
+    val haptics = rememberMomeHaptics()
+    val ytKey = remember(trailerUrl) { extractYouTubeKey(trailerUrl) }
+    var theaterOpen by remember(trailerUrl) { mutableStateOf(false) }
+    val thumbUrl = remember(ytKey, backdropHint) {
+        ytKey?.let { "https://img.youtube.com/vi/$it/hqdefault.jpg" } ?: backdropHint
+    }
+    val accent = palette.accent.takeIf { it.alpha > 0.1f } ?: MomeButtonTint
+    val shape = RoundedCornerShape(20.dp)
+
     Row(
         modifier = Modifier
-            .clip(CircleShape)
-            .background(Color.White.copy(alpha = 0.08f), CircleShape)
-            .border(0.5.dp, Color.White.copy(alpha = 0.16f), CircleShape)
-            .clickable {
-                if (onTrailerPlay != null) onTrailerPlay(trailerUrl)
-                else uriHandler.openUri(trailerUrl)
-            }
-            .padding(horizontal = 14.dp, vertical = 8.dp),
+            .fillMaxWidth()
+            .height(82.dp)
+            .press3DTouchLamp(maxTilt = 4.2f, pressedScale = 0.97f, lampStrength = 0.15f)
+            .clip(shape)
+            .background(MomeChromeTokens.DarkChromeTint.copy(alpha = 0.72f), shape)
+            .background(
+                Brush.horizontalGradient(
+                    listOf(accent.copy(alpha = 0.14f), Color.Transparent),
+                ),
+            )
+            .frostGrainOverlay()
+            .chromeHairline(20f, color = Color.White.copy(alpha = 0.13f))
+            .clickable(
+                interactionSource = remember { MutableInteractionSource() },
+                indication = null,
+            ) {
+                haptics.play(MomeHapticCue.PLAY)
+                when {
+                    ytKey != null -> theaterOpen = true
+                    onDirectPlay != null -> onDirectPlay(trailerUrl)
+                    else -> uriHandler.openUri(trailerUrl)
+                }
+            },
         verticalAlignment = Alignment.CenterVertically,
     ) {
+        Box(
+            modifier = Modifier
+                .width(134.dp)
+                .fillMaxHeight(),
+            contentAlignment = Alignment.Center,
+        ) {
+            if (thumbUrl.isNotBlank()) {
+                AsyncImage(
+                    model = thumbUrl,
+                    contentDescription = "$title trailer preview",
+                    contentScale = ContentScale.Crop,
+                    modifier = Modifier.fillMaxSize(),
+                )
+            } else {
+                Box(
+                    Modifier
+                        .fillMaxSize()
+                        .background(accent.copy(alpha = 0.24f)),
+                )
+            }
+            Box(
+                Modifier
+                    .fillMaxSize()
+                    .background(
+                        Brush.horizontalGradient(
+                            0.0f to Color.Black.copy(alpha = 0.20f),
+                            0.70f to Color.Black.copy(alpha = 0.45f),
+                            1.0f to Color.Black.copy(alpha = 0.85f),
+                        ),
+                    ),
+            )
+            Box(
+                modifier = Modifier
+                    .size(34.dp)
+                    .clip(CircleShape)
+                    .background(Color.White.copy(alpha = 0.92f), CircleShape)
+                    .chromeHairline(-1f, color = accent.copy(alpha = 0.45f)),
+                contentAlignment = Alignment.Center,
+            ) {
+                MomeCreativeGlyph(
+                    kind = MomeGlyphKind.Play,
+                    color = Color(0xFF0A0B0E),
+                    accent = accent,
+                    size = 15.dp,
+                )
+            }
+        }
+
+        Column(
+            modifier = Modifier
+                .weight(1f)
+                .padding(horizontal = 14.dp, vertical = 10.dp),
+            verticalArrangement = Arrangement.spacedBy(3.dp),
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                Text(
+                    text = if (ytKey != null) "OFFICIAL TRAILER" else "PREVIEW",
+                    color = accent,
+                    fontSize = 10.sp,
+                    fontWeight = FontWeight.ExtraBold,
+                    letterSpacing = 0.8.sp,
+                    maxLines = 1,
+                )
+                if (ytKey != null) {
+                    Text(
+                        text = "· YouTube HD",
+                        color = Color.White.copy(alpha = 0.56f),
+                        fontSize = 10.sp,
+                        fontWeight = FontWeight.Medium,
+                        maxLines = 1,
+                    )
+                }
+            }
+            Text(
+                text = trailerName.ifBlank { "Watch $title Trailer" },
+                color = Color.White,
+                fontSize = 14.sp,
+                fontWeight = FontWeight.SemiBold,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
+
         Icon(
-            painter = painterResource(R.drawable.flow_play),
+            painter = painterResource(R.drawable.ic_chevron_right),
             contentDescription = null,
-            tint = MomeButtonTint,
-            modifier = Modifier.size(15.dp),
+            tint = Color.White.copy(alpha = 0.65f),
+            modifier = Modifier
+                .padding(end = 14.dp)
+                .size(18.dp),
         )
-        Spacer(Modifier.width(8.dp))
-        Text("Watch trailer", color = MomeButtonTint, style = MaterialTheme.typography.labelLarge)
+    }
+
+    if (theaterOpen && ytKey != null) {
+        InAppTrailerDialog(
+            title = trailerName.ifBlank { "$title · Official Trailer" },
+            ytKey = ytKey,
+            watchUrl = trailerUrl,
+            accent = accent,
+            onDismiss = { theaterOpen = false },
+        )
+    }
+}
+
+@Composable
+private fun InAppTrailerDialog(
+    title: String,
+    ytKey: String,
+    watchUrl: String,
+    accent: Color,
+    onDismiss: () -> Unit,
+) {
+    val uriHandler = LocalUriHandler.current
+    val haptics = rememberMomeHaptics()
+    Dialog(
+        onDismissRequest = onDismiss,
+        properties = DialogProperties(usePlatformDefaultWidth = false, decorFitsSystemWindows = false),
+    ) {
+        val dialogView = LocalView.current
+        val dialogWindow = (dialogView.parent as? DialogWindowProvider)?.window
+        SideEffect {
+            dialogWindow?.let { window ->
+                WindowCompat.setDecorFitsSystemWindows(window, false)
+                window.setBackgroundDrawable(android.graphics.drawable.ColorDrawable(android.graphics.Color.TRANSPARENT))
+                window.decorView.setBackgroundColor(android.graphics.Color.TRANSPARENT)
+                window.statusBarColor = android.graphics.Color.TRANSPARENT
+                window.navigationBarColor = android.graphics.Color.TRANSPARENT
+                WindowInsetsControllerCompat(window, window.decorView).apply {
+                    isAppearanceLightStatusBars = false
+                    isAppearanceLightNavigationBars = false
+                }
+            }
+        }
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .background(Color(0xFF06070A).copy(alpha = 0.96f))
+                .statusBarsPadding()
+                .navigationBarsPadding(),
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .align(Alignment.Center)
+                    .padding(horizontal = 18.dp),
+                verticalArrangement = Arrangement.spacedBy(14.dp),
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    Text(
+                        text = title,
+                        color = Color.White,
+                        fontSize = 16.sp,
+                        fontWeight = FontWeight.Bold,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f),
+                    )
+                    Box(
+                        modifier = Modifier
+                            .size(38.dp)
+                            .press3DTouchLamp(maxTilt = 5f, pressedScale = 0.92f)
+                            .clip(CircleShape)
+                            .background(Color.White.copy(alpha = 0.12f), CircleShape)
+                            .clickable {
+                                haptics.play(MomeHapticCue.TICK)
+                                onDismiss()
+                            },
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        MomeCreativeGlyph(MomeGlyphKind.Close, color = Color.White, size = 18.dp)
+                    }
+                }
+                AndroidView(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .aspectRatio(16f / 9f)
+                        .clip(RoundedCornerShape(20.dp))
+                        .background(Color.Black)
+                        .chromeHairline(20f, color = Color.White.copy(alpha = 0.16f)),
+                    factory = { ctx ->
+                        WebView(ctx).apply {
+                            settings.javaScriptEnabled = true
+                            settings.domStorageEnabled = true
+                            settings.mediaPlaybackRequiresUserGesture = false
+                            webViewClient = WebViewClient()
+                            webChromeClient = WebChromeClient()
+                            val embedUrl = "https://www.youtube.com/embed/${Uri.encode(ytKey)}?autoplay=1&playsinline=1&rel=0&modestbranding=1&origin=https%3A%2F%2Fsadify.app"
+                            val html = """
+                                <!doctype html>
+                                <html><head><meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1" />
+                                <style>html,body,iframe{width:100%;height:100%;margin:0;padding:0;border:0;overflow:hidden;background:#000}</style>
+                                </head><body><iframe src="$embedUrl" title="Trailer"
+                                allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture; web-share"
+                                referrerpolicy="strict-origin-when-cross-origin" allowfullscreen></iframe></body></html>
+                            """.trimIndent()
+                            loadDataWithBaseURL("https://sadify.app/", html, "text/html", "UTF-8", null)
+                        }
+                    },
+                    update = {},
+                    onRelease = { it.destroy() },
+                )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(
+                        text = "Embedded Cinema Theater",
+                        color = Color.White.copy(alpha = 0.56f),
+                        fontSize = 12.sp,
+                    )
+                    Row(
+                        modifier = Modifier
+                            .pressAction(tiltDeg = 4f) {
+                                haptics.play(MomeHapticCue.TAP)
+                                uriHandler.openUri(watchUrl)
+                            }
+                            .clip(CircleShape)
+                            .background(accent.copy(alpha = 0.18f), CircleShape)
+                            .chromeHairline(-1f, color = accent.copy(alpha = 0.45f))
+                            .padding(horizontal = 14.dp, vertical = 7.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        MomeCreativeGlyph(MomeGlyphKind.Share, color = accent, size = 14.dp)
+                        Text("Open in YouTube", color = accent, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                    }
+                }
+            }
+        }
     }
 }
 

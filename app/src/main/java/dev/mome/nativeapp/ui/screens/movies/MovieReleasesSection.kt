@@ -431,6 +431,32 @@ private fun MovyMovieHeroCard(
                         },
                 )
             }
+            val runtimeBadge = remember(savedProgress, runtimeText) {
+                if (savedProgress != null && savedProgress.positionMs > 0L && savedProgress.durationMs > 0L) {
+                    fun fmtClock(ms: Long): String {
+                        val sec = (ms / 1000L).coerceAtLeast(0L)
+                        val h = sec / 3600L
+                        val m = (sec % 3600L) / 60L
+                        val s = sec % 60L
+                        return if (h > 0L) "%d:%02d:%02d".format(h, m, s) else "%d:%02d".format(m, s)
+                    }
+                    "${fmtClock(savedProgress.positionMs)} / ${fmtClock(savedProgress.durationMs)}"
+                } else runtimeText
+            }
+            if (runtimeBadge.isNotBlank()) {
+                Text(
+                    text = runtimeBadge,
+                    color = Color.White,
+                    fontSize = 9.5.sp,
+                    fontWeight = FontWeight.Bold,
+                    modifier = Modifier
+                        .align(Alignment.BottomStart)
+                        .padding(start = 8.dp, bottom = if (rawFrac > 0f && !finished) 9.dp else 8.dp)
+                        .clip(RoundedCornerShape(5.dp))
+                        .background(Color.Black.copy(alpha = 0.70f))
+                        .padding(horizontal = 6.dp, vertical = 2.dp),
+                )
+            }
             if (finished) {
                 Box(
                     modifier = Modifier

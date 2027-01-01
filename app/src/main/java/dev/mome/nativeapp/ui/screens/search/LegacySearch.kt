@@ -830,6 +830,7 @@ internal fun ProviderContentScreen(
         } ?: activeItem.image
         val details = buildList {
             if (resolvedYear.isNotBlank()) add(resolvedYear)
+            extendedDetails?.runtime?.takeIf(String::isNotBlank)?.let { add(it) }
             addAll(resolvedGenres)
             resolvedRating.takeIf(String::isNotBlank)?.let { add("★ $it") }
         }
@@ -878,9 +879,24 @@ internal fun ProviderContentScreen(
         val tmdbSeasonCache = remember(item.provider.value, item.link) {
             mutableStateMapOf<Int, Map<Int, TmdbEpisodeMetadata>>()
         }
-        LaunchedEffect(storyIdentity, seriesMode, activeSeasonNum) {
-            if (!seriesMode || activeSeasonNum <= 0 || activeSeasonNum in tmdbSeasonCache) return@LaunchedEffect
-            val epMap = runCatching { fetchTmdbSeasonEpisodes(storyIdentity, activeSeasonNum) }.getOrNull().orEmpty()
+        LaunchedEffect(storyIdentity, seriesMode, activeSeasonNum, extendedDetails?.imdbId, extendedDetails?.tmdbId, extendedDetails?.runtimeMinutes) {
+            if (!seriesMode || activeSeasonNum <= 0) return@LaunchedEffect
+            val richIdentity = storyIdentity.copy(
+                imdbId = storyIdentity.imdbId.ifBlank { extendedDetails?.imdbId.orEmpty() },
+                tmdbId = storyIdentity.tmdbId.ifBlank { extendedDetails?.tmdbId.orEmpty() },
+            )
+            val prev = tmdbSeasonCache[activeSeasonNum]
+            val shouldLoad = prev == null || (prev.isEmpty() && (richIdentity.tmdbId.isNotBlank() || richIdentity.imdbId.isNotBlank()))
+            if (!shouldLoad) return@LaunchedEffect
+            val epMap = runCatching {
+                fetchTmdbSeasonEpisodes(
+                    identity = richIdentity,
+                    seasonNumber = activeSeasonNum,
+                    title = resolvedTitle,
+                    year = resolvedYear,
+                    fallbackRuntimeMin = extendedDetails?.runtimeMinutes ?: 0,
+                )
+            }.getOrNull().orEmpty()
             if (epMap.isNotEmpty()) {
                 tmdbSeasonCache[activeSeasonNum] = epMap
             }
@@ -994,6 +1010,7 @@ internal fun ProviderContentScreen(
                     year = resolvedYear,
                     overview = info.text("synopsis").ifBlank { info.text("description") }.ifBlank { post.text("synopsis") },
                     palette = palette,
+                    backdropHint = backdrop,
                     trailerUrl = info.text("trailerUrl").takeIf { it.startsWith("http") },
                     onTrailerPlay = { trailer ->
                         startPlayback(StreamTarget("Trailer", trailer, "movie", directMedia = Source("Trailer", trailer)))
@@ -1133,6 +1150,7 @@ internal fun ProviderContentScreen(
                                 downloadQualityFilter = null
                                 downloadTarget = card
                             },
+                            fallbackRuntimeMin = extendedDetails?.runtimeMinutes ?: 0,
                         )
                     }
                 } else {
@@ -1158,6 +1176,7 @@ internal fun ProviderContentScreen(
                                 downloadQualityFilter = null
                                 downloadTarget = card
                             },
+                            fallbackRuntimeMin = extendedDetails?.runtimeMinutes ?: 0,
                             modifier = Modifier.animateItem(),
                         )
                     }

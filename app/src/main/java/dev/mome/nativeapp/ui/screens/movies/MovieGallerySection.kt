@@ -3,17 +3,21 @@ package dev.mome.nativeapp.ui.screens
 import android.content.Intent
 import android.net.Uri
 import android.util.LruCache
+import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
+import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.gestures.detectTransformGestures
 import androidx.compose.foundation.gestures.detectVerticalDragGestures
@@ -33,6 +37,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
@@ -48,6 +53,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -613,6 +619,8 @@ internal fun MovieGallerySection(
 
     val rowState = rememberLazyListState()
     val bankDeg = remember { Animatable(0f) }
+    var galleryMode by remember(stableKey) { mutableStateOf("Reel") }
+    var deckActiveIndex by remember(stableKey) { mutableIntStateOf(0) }
 
     LaunchedEffect(rowState) {
         var lastIdx = rowState.firstVisibleItemIndex
@@ -689,6 +697,41 @@ internal fun MovieGallerySection(
                     )
                 }
             }
+            if (frames.size > 1) {
+                val modeTrackBg = MomeChromeTokens.DarkChromeTint.copy(alpha = 0.72f)
+                val modeBorder = Color.White.copy(alpha = 0.12f)
+                MomeLiquidLensTrack(
+                    items = listOf("Reel", "Deck"),
+                    selected = galleryMode,
+                    onSelect = { galleryMode = it },
+                    style = MomeLensSegmentStyle(
+                        cornerDp = 16f,
+                        trackBg = modeTrackBg,
+                        trackBorder = modeBorder,
+                        pillFill = Brush.horizontalGradient(listOf(accent, accent)),
+                        pillBorder = accent.copy(alpha = 0.48f),
+                        insetDp = 2.5f,
+                        bend = 0.14f,
+                        ends = 0.18f,
+                        shade = 0.10f,
+                        body = 0.06f,
+                    ),
+                    horizontalArrangement = Arrangement.spacedBy(1.dp),
+                ) { modeLabel, selected ->
+                    val fg by animateColorAsState(
+                        targetValue = if (selected) Color.White else Color.White.copy(alpha = 0.65f),
+                        animationSpec = MomeMotion.quickTween(160),
+                        label = "galModeFg",
+                    )
+                    Text(
+                        text = modeLabel,
+                        color = fg,
+                        fontSize = 11.sp,
+                        fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
+                    )
+                }
+            }
         }
 
         if (frames.isEmpty() && loading) {
@@ -706,28 +749,62 @@ internal fun MovieGallerySection(
                 }
             }
         } else {
-            LazyRow(
-                state = rowState,
+            Box(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .springEdge(horizontal = true),
-                contentPadding = PaddingValues(horizontal = 20.dp),
-                horizontalArrangement = Arrangement.spacedBy(12.dp),
+                    .background(
+                        Brush.radialGradient(
+                            colors = listOf(accent.copy(alpha = 0.12f), Color.Transparent),
+                            radius = 650f,
+                        ),
+                    ),
             ) {
-                itemsIndexed(
-                    items = frames,
-                    key = { idx, item -> "gal:$idx:${item.id}" },
-                ) { idx, frame ->
-                    GalleryFilmFrameCard(
-                        index = idx,
-                        frame = frame,
-                        accent = accent,
-                        bankAngle = { bankDeg.value },
-                        onOpen = { rect ->
-                            haptics.play(MomeHapticCue.TICK)
-                            lightboxState = idx to rect
-                        },
-                    )
+                AnimatedContent(
+                    targetState = galleryMode,
+                    transitionSpec = {
+                        fadeIn(tween(220, easing = MomeMotion.FastOutCubic)) togetherWith
+                            fadeOut(tween(150))
+                    },
+                    label = "galleryViewMode",
+                ) { mode ->
+                    if (mode == "Deck" && frames.size > 1) {
+                        GallerySwipeableDeck(
+                            frames = frames,
+                            currentIndex = deckActiveIndex.coerceIn(0, frames.lastIndex),
+                            accent = accent,
+                            onIndexChange = { deckActiveIndex = it },
+                            onOpen = { idx, rect ->
+                                haptics.play(MomeHapticCue.TICK)
+                                lightboxState = idx to rect
+                            },
+                        )
+                    } else {
+                        LazyRow(
+                            state = rowState,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .springEdge(horizontal = true),
+                            contentPadding = PaddingValues(horizontal = 20.dp),
+                            horizontalArrangement = Arrangement.spacedBy(12.dp),
+                        ) {
+                            itemsIndexed(
+                                items = frames,
+                                key = { idx, item -> "gal:$idx:${item.id}" },
+                            ) { idx, frame ->
+                                GalleryFilmFrameCard(
+                                    index = idx,
+                                    frame = frame,
+                                    accent = accent,
+                                    rowState = rowState,
+                                    bankAngle = { bankDeg.value },
+                                    onOpen = { rect ->
+                                        haptics.play(MomeHapticCue.TICK)
+                                        lightboxState = idx to rect
+                                    },
+                                )
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -746,10 +823,184 @@ internal fun MovieGallerySection(
 }
 
 @Composable
+private fun GallerySwipeableDeck(
+    frames: List<MovieGalleryFrame>,
+    currentIndex: Int,
+    accent: Color,
+    onIndexChange: (Int) -> Unit,
+    onOpen: (Int, Rect?) -> Unit,
+) {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    val haptics = rememberMomeHaptics()
+    val dragX = remember { Animatable(0f) }
+    var topCardBounds by remember { mutableStateOf<Rect?>(null) }
+
+    val visibleIndices = remember(currentIndex, frames.size) {
+        val count = minOf(3, frames.size)
+        (count - 1 downTo 0).map { depth ->
+            (currentIndex + depth) % frames.size
+        }
+    }
+
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 20.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.spacedBy(12.dp),
+    ) {
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(216.dp),
+            contentAlignment = Alignment.Center,
+        ) {
+            visibleIndices.forEach { frameIdx ->
+                val depth = (frameIdx - currentIndex + frames.size) % frames.size
+                val isTop = depth == 0
+                val frame = frames[frameIdx]
+                val dragRatio = (abs(dragX.value) / 280f).coerceIn(0f, 1f)
+                val baseRot = when (depth) {
+                    1 -> -3.4f + dragRatio * 3.4f
+                    2 -> 2.8f - dragRatio * 1.2f
+                    else -> 0f
+                }
+                val baseScale = when (depth) {
+                    1 -> lerp(0.94f, 1f, dragRatio)
+                    2 -> lerp(0.88f, 0.94f, dragRatio)
+                    else -> 1f - dragRatio * 0.04f
+                }
+                val baseY = when (depth) {
+                    1 -> lerp(11f, 0f, dragRatio)
+                    2 -> lerp(20f, 11f, dragRatio)
+                    else -> 0f
+                }
+
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(194.dp)
+                        .then(
+                            if (isTop) Modifier.onGloballyPositioned { coords ->
+                                if (coords.isAttached) topCardBounds = coords.boundsInRoot()
+                            } else Modifier,
+                        )
+                        .graphicsLayer {
+                            translationX = if (isTop) dragX.value else 0f
+                            translationY = baseY.dp.toPx()
+                            rotationZ = baseRot + if (isTop) (dragX.value * 0.032f).coerceIn(-12f, 12f) else 0f
+                            scaleX = baseScale
+                            scaleY = baseScale
+                        }
+                        .then(
+                            if (isTop) {
+                                Modifier
+                                    .press3DTouchLamp(maxTilt = 4.5f, pressedScale = 0.98f, lampStrength = 0.14f)
+                                    .pointerInput(currentIndex, frames.size) {
+                                        detectHorizontalDragGestures(
+                                            onDragEnd = {
+                                                scope.launch {
+                                                    if (abs(dragX.value) > 150f) {
+                                                        val dir = if (dragX.value >= 0f) 1f else -1f
+                                                        haptics.play(MomeHapticCue.TICK)
+                                                        dragX.animateTo(dir * size.width * 0.9f, tween(160, easing = MomeMotion.FastOutCubic))
+                                                        val next = if (dir < 0f) (currentIndex + 1) % frames.size else (currentIndex - 1 + frames.size) % frames.size
+                                                        onIndexChange(next)
+                                                        dragX.snapTo(0f)
+                                                    } else {
+                                                        dragX.animateTo(0f, spring(dampingRatio = 0.68f, stiffness = 360f))
+                                                    }
+                                                }
+                                            },
+                                            onDragCancel = {
+                                                scope.launch { dragX.animateTo(0f, MomeMotion.Snappy) }
+                                            },
+                                            onHorizontalDrag = { change, delta ->
+                                                change.consume()
+                                                scope.launch { dragX.snapTo(dragX.value + delta) }
+                                            },
+                                        )
+                                    }
+                                    .clickable(
+                                        interactionSource = remember { MutableInteractionSource() },
+                                        indication = null,
+                                        role = Role.Button,
+                                    ) {
+                                        onOpen(frameIdx, topCardBounds)
+                                    }
+                            } else Modifier,
+                        )
+                        .clip(RoundedCornerShape(22.dp))
+                        .background(Color(0xFF0E1016))
+                        .chromeHairline(22f, color = Color.White.copy(alpha = if (isTop) 0.20f else 0.10f)),
+                ) {
+                    val req = remember(frame.thumbUrl, context) {
+                        ImageRequest.Builder(context)
+                            .data(frame.thumbUrl)
+                            .size(720, 420)
+                            .crossfade(160)
+                            .build()
+                    }
+                    AsyncImage(
+                        model = req,
+                        contentDescription = "Scene ${frameIdx + 1}",
+                        contentScale = ContentScale.Crop,
+                        modifier = Modifier.fillMaxSize(),
+                    )
+                    Box(
+                        Modifier
+                            .align(Alignment.BottomCenter)
+                            .fillMaxWidth()
+                            .height(62.dp)
+                            .background(
+                                Brush.verticalGradient(listOf(Color.Transparent, Color.Black.copy(alpha = 0.78f))),
+                            ),
+                    )
+                    Row(
+                        modifier = Modifier
+                            .align(Alignment.BottomStart)
+                            .fillMaxWidth()
+                            .padding(horizontal = 14.dp, vertical = 12.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                    ) {
+                        Text(
+                            text = "SCENE ${String.format(Locale.US, "%02d", frameIdx + 1)} / ${frames.size}",
+                            color = Color.White.copy(alpha = 0.92f),
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.Bold,
+                            fontFamily = FontFamily.Monospace,
+                        )
+                        Text(
+                            text = frame.sourceTag,
+                            color = accent,
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            modifier = Modifier
+                                .clip(CircleShape)
+                                .background(Color.Black.copy(alpha = 0.56f), CircleShape)
+                                .padding(horizontal = 8.dp, vertical = 3.dp),
+                        )
+                    }
+                }
+            }
+        }
+        Text(
+            text = "Swipe print to flip · Tap to expand",
+            color = Color.White.copy(alpha = 0.54f),
+            fontSize = 11.5.sp,
+            fontWeight = FontWeight.Medium,
+        )
+    }
+}
+
+@Composable
 private fun GalleryFilmFrameCard(
     index: Int,
     frame: MovieGalleryFrame,
     accent: Color,
+    rowState: LazyListState,
     bankAngle: () -> Float,
     onOpen: (Rect?) -> Unit,
 ) {
@@ -778,6 +1029,18 @@ private fun GalleryFilmFrameCard(
                 if (coords.isAttached) cardBounds = coords.boundsInRoot()
             }
             .graphicsLayer {
+                val layoutInfo = rowState.layoutInfo
+                val vpCenter = (layoutInfo.viewportStartOffset + layoutInfo.viewportEndOffset) * 0.5f
+                val vpSpan = (layoutInfo.viewportEndOffset - layoutInfo.viewportStartOffset).toFloat().coerceAtLeast(1f)
+                val info = layoutInfo.visibleItemsInfo.firstOrNull { it.index == index }
+                val focus = if (info != null) {
+                    val itemCenter = info.offset + info.size * 0.5f
+                    1f - (abs(itemCenter - vpCenter) / (vpSpan * 0.65f)).coerceIn(0f, 1f)
+                } else 0.5f
+                val spotScale = lerp(0.955f, 1.032f, focus)
+                scaleX = spotScale
+                scaleY = spotScale
+                alpha = lerp(0.76f, 1f, focus)
                 val tilt = bankAngle()
                 if (abs(tilt) > 0.05f) {
                     rotationY = tilt

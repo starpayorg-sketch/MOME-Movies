@@ -41,6 +41,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.draw.drawWithCache
 import androidx.compose.ui.draw.drawWithContent
+import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.graphics.BlendMode
@@ -69,6 +70,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
@@ -1266,28 +1268,132 @@ private fun SynopsisPlayCircle(
 }
 
 @Composable
-internal fun SynopsisAbout(description: String, palette: SynopsisPalette) {
+internal fun SynopsisAbout(
+    description: String,
+    palette: SynopsisPalette,
+    tagline: String = "",
+) {
+    val haptics = rememberMomeHaptics()
     var expanded by remember(description) { mutableStateOf(false) }
     var clipped by remember(description) { mutableStateOf(false) }
-    Column(Modifier.fillMaxWidth().animateContentSize()) {
-        Text("About", Modifier.padding(bottom = 6.dp), style = MaterialTheme.typography.titleMedium, color = Color.White)
-        Text(
-            description,
-            Modifier.fillMaxWidth().then(if (clipped || expanded) Modifier.clickable { expanded = !expanded } else Modifier),
-            style = MaterialTheme.typography.bodyLarge, fontWeight = FontWeight.Medium,
-            color = Color.White.copy(.80f), maxLines = if (expanded) Int.MAX_VALUE else 2,
-            overflow = TextOverflow.Ellipsis,
-            onTextLayout = { if (!expanded) clipped = it.hasVisualOverflow },
-        )
-        if (clipped || expanded) {
-            Text(
-                if (expanded) "Less" else "More",
-                Modifier
-                    .padding(vertical = 4.dp)
-                    .clickable { expanded = !expanded },
-                color = MomeButtonTint,
-                style = MaterialTheme.typography.labelLarge,
+    val chevronRot by animateFloatAsState(
+        targetValue = if (expanded) 180f else 0f,
+        animationSpec = tween(durationMillis = 220, easing = MomeMotion.FastOutCubic),
+        label = "aboutChevron",
+    )
+    val accent = palette.accent.takeIf { it.alpha > 0.1f } ?: MomeButtonTint
+    val canExpand = clipped || expanded
+    val cardShape = RoundedCornerShape(20.dp)
+
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .then(
+                if (canExpand) {
+                    Modifier.pressAction(tiltDeg = 2.8f, lampStrength = 0.08f) {
+                        haptics.play(MomeHapticCue.TICK)
+                        expanded = !expanded
+                    }
+                } else Modifier,
             )
+            .clip(cardShape)
+            .background(MomeChromeTokens.DarkChromeTint.copy(alpha = 0.62f), cardShape)
+            .background(
+                Brush.verticalGradient(
+                    listOf(Color.White.copy(alpha = 0.06f), Color.Transparent),
+                ),
+            )
+            .frostGrainOverlay()
+            .chromeHairline(20f, color = Color.White.copy(alpha = 0.11f))
+            .animateContentSize(animationSpec = MomeMotion.spec(MomeMotionGroup.SHEETS))
+            .padding(horizontal = 16.dp, vertical = 14.dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Box(
+                Modifier
+                    .size(width = 3.dp, height = 14.dp)
+                    .clip(CircleShape)
+                    .background(accent),
+            )
+            Text(
+                text = "STORYLINE",
+                color = accent,
+                fontSize = 11.sp,
+                fontWeight = FontWeight.ExtraBold,
+                letterSpacing = 0.9.sp,
+            )
+        }
+        if (tagline.isNotBlank()) {
+            Text(
+                text = "“$tagline”",
+                color = Color.White.copy(alpha = 0.90f),
+                fontSize = 13.5.sp,
+                fontStyle = FontStyle.Italic,
+                fontWeight = FontWeight.Medium,
+                lineHeight = 19.sp,
+            )
+        }
+        Box {
+            Text(
+                text = description,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .then(
+                        if (!expanded && clipped) {
+                            Modifier
+                                .graphicsLayer { compositingStrategy = CompositingStrategy.Offscreen }
+                                .drawWithContent {
+                                    drawContent()
+                                    drawRect(
+                                        brush = Brush.verticalGradient(
+                                            0.0f to Color.Black,
+                                            0.62f to Color.Black,
+                                            1.0f to Color.Transparent,
+                                        ),
+                                        blendMode = BlendMode.DstIn,
+                                    )
+                                }
+                        } else Modifier,
+                    ),
+                style = MaterialTheme.typography.bodyLarge.copy(
+                    fontSize = 14.5.sp,
+                    lineHeight = 22.sp,
+                ),
+                fontWeight = FontWeight.Normal,
+                color = Color.White.copy(alpha = 0.82f),
+                maxLines = if (expanded) Int.MAX_VALUE else 3,
+                overflow = TextOverflow.Clip,
+                onTextLayout = { if (!expanded) clipped = it.hasVisualOverflow },
+            )
+        }
+        if (canExpand) {
+            Row(
+                modifier = Modifier
+                    .clip(CircleShape)
+                    .background(Color.White.copy(alpha = 0.08f), CircleShape)
+                    .padding(horizontal = 11.dp, vertical = 5.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(5.dp),
+            ) {
+                Text(
+                    text = if (expanded) "Show less" else "Read full synopsis",
+                    color = accent,
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.SemiBold,
+                )
+                Icon(
+                    painter = painterResource(R.drawable.expand_more),
+                    contentDescription = null,
+                    tint = accent,
+                    modifier = Modifier
+                        .size(14.dp)
+                        .rotate(chevronRot),
+                )
+            }
         }
     }
 }

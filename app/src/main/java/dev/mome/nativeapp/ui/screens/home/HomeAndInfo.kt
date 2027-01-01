@@ -10,11 +10,13 @@ import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -247,13 +249,14 @@ import dev.mome.nativeapp.Source
     var storyOpen by remember(movie.type, movie.id) { mutableStateOf(false) }
     var searchOpen by remember(movie.type, movie.id) { mutableStateOf(false) }
     var extendedDetails by remember(movie.type, movie.id) { mutableStateOf<ExtendedDetails?>(null) }
-    var resolvedContent by remember(movie.type, movie.id, activeProvider?.value) {
+    var manualSourceRef by remember(movie.type, movie.id) { mutableStateOf<ProviderContentRef?>(null) }
+    var resolvedContent by remember(movie.type, movie.id, activeProvider?.value, manualSourceRef) {
         mutableStateOf<ProviderFailover.FallbackContent?>(null)
     }
-    var resolvedEpisodes by remember(movie.type, movie.id, activeProvider?.value) {
+    var resolvedEpisodes by remember(movie.type, movie.id, activeProvider?.value, manualSourceRef) {
         mutableStateOf<Map<String, List<Map<String, Any?>>>>(emptyMap())
     }
-    var sourceLookupDone by remember(movie.type, movie.id, activeProvider?.value) { mutableStateOf(false) }
+    var sourceLookupDone by remember(movie.type, movie.id, activeProvider?.value, manualSourceRef) { mutableStateOf(false) }
     var autoLaunchPending by remember(movie.type, movie.id) { mutableStateOf(false) }
     var downloadTarget by remember(movie.type, movie.id) { mutableStateOf<StreamTarget?>(null) }
     var downloadQualityFilter by remember(movie.type, movie.id) { mutableStateOf<String?>(null) }
@@ -271,19 +274,25 @@ import dev.mome.nativeapp.Source
     LaunchedEffect(storyOpen) { onStoryVisibilityChanged(storyOpen) }
     DisposableEffect(Unit) { onDispose { onStoryVisibilityChanged(false) } }
 
-    // Pre-resolve active provider match in background so Play starts directly in 1 tap (no double-tap chooser)
-    LaunchedEffect(movie.id, movie.title, movie.year, movie.type, activeProvider?.value) {
+    // Pre-resolve active or selected provider match in background so Play, Releases & Episodes render in ONE screen
+    LaunchedEffect(movie.id, movie.title, movie.year, movie.type, activeProvider?.value, manualSourceRef) {
         sourceLookupDone = false
         try {
-            val found = ProviderFailover.resolveContentForPreferredProvider(
-                title = movie.title,
-                year = movie.year,
-                mediaType = movie.type,
-                preferredProvider = activeProvider,
-                imdbId = storyIdentity.imdbId.ifBlank { extendedDetails?.imdbId.orEmpty() },
-                tmdbId = storyIdentity.tmdbId.ifBlank { extendedDetails?.tmdbId.orEmpty() },
-                manager = manager,
-            )
+            val pickedRef = manualSourceRef
+            val found = if (pickedRef != null) {
+                val meta = runCatching { manager.getMeta(pickedRef.provider, pickedRef.link) }.getOrNull()
+                if (meta != null) ProviderFailover.FallbackContent(pickedRef, meta) else null
+            } else {
+                ProviderFailover.resolveContentForPreferredProvider(
+                    title = movie.title,
+                    year = movie.year,
+                    mediaType = movie.type,
+                    preferredProvider = activeProvider,
+                    imdbId = storyIdentity.imdbId.ifBlank { extendedDetails?.imdbId.orEmpty() },
+                    tmdbId = storyIdentity.tmdbId.ifBlank { extendedDetails?.tmdbId.orEmpty() },
+                    manager = manager,
+                )
+            }
             resolvedContent = found
             if (found != null) {
                 val foundGroups = found.metadata.rows("linkList").ifEmpty { found.metadata.rows("links") }
@@ -323,6 +332,101 @@ import dev.mome.nativeapp.Source
             g.playableTargets(idx, resolvedType, resolvedEpisodes)
         }
     }
+    var selectedSeasonGroupIndex by remember(resolvedContent?.ref?.link) { mutableIntStateOf(0) }
+    LaunchedEffect(seriesMode, seriesSeasons) {
+        if (seriesMode && seriesSeasons.isNotEmpty()) {
+            val primaryIndices = seriesSeasons.map { it.primaryGroupIndex }
+            if (selectedSeasonGroupIndex !in primaryIndices) {
+                selectedSeasonGroupIndex = seriesSeasons.first().primaryGroupIndex
+            }
+        }
+    }
+    val activeSeasonIndex = remember(seriesSeasons, selectedSeasonGroupIndex) {
+        seriesSeasons.indexOfFirst {
+            it.primaryGroupIndex == selectedSeasonGroupIndex || selectedSeasonGroupIndex in it.backupGroupIndices
+        }.coerceAtLeast(0)
+    }
+    val activeSeason = seriesSeasons.getOrNull(activeSeasonIndex)
+    val activeSeasonNum = activeSeason?.seasonNum ?: 1
+    val activeSeasonLink = remember(resolvedGroups, selectedSeasonGroupIndex) {
+        resolvedGroups.getOrNull(selectedSeasonGroupIndex)?.seasonLink().orEmpty()
+    }
+    LaunchedEffect(resolvedContent?.ref?.link, activeSeasonLink) {
+        val content = resolvedContent ?: return@LaunchedEffect
+        if (activeSeasonLink.isBlank() || activeSeasonLink in resolvedEpisodes) return@LaunchedEffect
+        val eps = runCatching { manager.getEpisodes(content.ref.provider, activeSeasonLink) }.getOrNull().orEmpty()
+        if (eps.isNotEmpty()) {
+            resolvedEpisodes = resolvedEpisodes + (activeSeasonLink to eps)
+        }
+    }
+    val tmdbSeasonCache = remember(movie.type, movie.id) {
+        mutableStateMapOf<Int, Map<Int, TmdbEpisodeMetadata>>()
+    }
+    LaunchedEffect(storyIdentity, seriesMode, activeSeasonNum, extendedDetails?.imdbId, extendedDetails?.tmdbId, extendedDetails?.runtimeMinutes) {
+        if (!seriesMode || activeSeasonNum <= 0) return@LaunchedEffect
+        val richIdentity = storyIdentity.copy(
+            imdbId = storyIdentity.imdbId.ifBlank { extendedDetails?.imdbId.orEmpty() },
+            tmdbId = storyIdentity.tmdbId.ifBlank { extendedDetails?.tmdbId.orEmpty() },
+        )
+        val cachedMap = tmdbSeasonCache[activeSeasonNum]
+        val needsRefresh = cachedMap == null || (cachedMap.isEmpty() && (richIdentity.tmdbId.isNotBlank() || richIdentity.imdbId.isNotBlank()))
+        if (!needsRefresh) return@LaunchedEffect
+        val epMap = runCatching {
+            fetchTmdbSeasonEpisodes(
+                identity = richIdentity,
+                seasonNumber = activeSeasonNum,
+                title = movie.title,
+                year = movie.year,
+                fallbackRuntimeMin = extendedDetails?.runtimeMinutes ?: 0,
+            )
+        }.getOrNull().orEmpty()
+        if (epMap.isNotEmpty()) {
+            tmdbSeasonCache[activeSeasonNum] = epMap
+        }
+    }
+    val activeTmdbEpisodes = tmdbSeasonCache[activeSeasonNum].orEmpty()
+    val seasonEpisodes = remember(seriesMode, activeSeason, resolvedGroups, selectedSeasonGroupIndex, resolvedType, resolvedEpisodes) {
+        if (!seriesMode) emptyList()
+        else activeSeason?.episodes.orEmpty().ifEmpty {
+            resolvedGroups.getOrNull(selectedSeasonGroupIndex)
+                ?.playableTargets(selectedSeasonGroupIndex, resolvedType, resolvedEpisodes)
+                .orEmpty()
+                .filterNot { isZipOrBatchPack(it.title, it.link) }
+        }
+    }
+    var epSearchQuery by remember(selectedSeasonGroupIndex) { mutableStateOf("") }
+    var epReverseOrder by rememberSaveable(movie.type, movie.id) { mutableStateOf(false) }
+    var epCardView by remember {
+        mutableStateOf(context.getSharedPreferences("style", 0).getString("episodes_view", "list") == "card")
+    }
+    var epVisibleCount by remember(selectedSeasonGroupIndex) { mutableIntStateOf(16) }
+    var expandedEpisodeLink by remember(selectedSeasonGroupIndex) { mutableStateOf<String?>(null) }
+    val indexedSeasonEpisodes = remember(seasonEpisodes) {
+        seasonEpisodes.mapIndexed { pos, card ->
+            val epNum = extractEpisodeNumber(card.title) ?: (pos + 1)
+            epNum to card
+        }
+    }
+    val filteredEpisodes = remember(indexedSeasonEpisodes, epSearchQuery, epReverseOrder, activeTmdbEpisodes) {
+        val q = epSearchQuery.trim()
+        val matched = if (q.isBlank()) {
+            indexedSeasonEpisodes
+        } else {
+            indexedSeasonEpisodes.filter { (epNum, card) ->
+                val tmdbName = activeTmdbEpisodes[epNum]?.name.orEmpty()
+                "$epNum ${card.title} $tmdbName".contains(q, ignoreCase = true)
+            }
+        }
+        if (epReverseOrder) matched.asReversed() else matched
+    }
+    val pagedListEpisodes = remember(filteredEpisodes, epVisibleCount, epSearchQuery) {
+        if (epSearchQuery.isNotBlank() || filteredEpisodes.size <= epVisibleCount) filteredEpisodes
+        else filteredEpisodes.take(epVisibleCount)
+    }
+    val activeGroupQuality = remember(resolvedGroups, selectedSeasonGroupIndex) {
+        val grp = resolvedGroups.getOrNull(selectedSeasonGroupIndex)
+        extractQualityTier(listOf(grp?.text("quality").orEmpty(), grp?.text("title").orEmpty()).joinToString(" "))
+    }
     val primaryTarget = remember(seriesMode, moviePlan, seriesSeasons, resolvedGroups, resolvedEpisodes, resolvedType) {
         if (seriesMode) {
             seriesSeasons.firstOrNull()?.episodes?.firstOrNull()
@@ -361,7 +465,7 @@ import dev.mome.nativeapp.Source
                     synopsis = meta.text("synopsis").ifBlank { movie.overview },
                     saved = isSaved,
                     save = onSave,
-                    related = onProviderSelect,
+                    related = { manualSourceRef = it },
                     imdbId = storyIdentity.imdbId.ifBlank { meta.text("imdbId") }.ifBlank { extendedDetails?.imdbId.orEmpty() },
                     tmdbId = storyIdentity.tmdbId.ifBlank { meta.text("tmdbId") }.ifBlank { extendedDetails?.tmdbId.orEmpty() },
                     logoUrl = titleLogo?.takeIf { it.isNotBlank() } ?: meta.text("logo").ifBlank { extendedDetails?.logoUrl.orEmpty() },
@@ -407,9 +511,13 @@ import dev.mome.nativeapp.Source
         }
     }
 
-    val details = remember(movie) {
-        listOf(movie.year, movie.type.replaceFirstChar { it.uppercase() }) + movie.genres.take(3) +
-            listOfNotNull(movie.rating.takeIf { it.isNotBlank() && it != "0.0" }?.let { "$it Rating" })
+    val details = remember(movie, extendedDetails) {
+        listOfNotNull(
+            movie.year.takeIf(String::isNotBlank),
+            extendedDetails?.runtime?.takeIf(String::isNotBlank),
+            movie.type.replaceFirstChar { it.uppercase() }.takeIf(String::isNotBlank),
+        ) + movie.genres.take(3) +
+            listOfNotNull(movie.rating.takeIf { it.isNotBlank() && it != "0.0" }?.let { "★ $it" })
     }
 
     SynopsisPage(
@@ -448,106 +556,168 @@ import dev.mome.nativeapp.Source
                 year = movie.year,
                 overview = movie.overview,
                 palette = palette,
+                backdropHint = movie.backdrop.ifBlank { movie.poster },
                 onLogo = { titleLogo = it },
+                showExtendedSections = false,
                 onDetailsReady = { extendedDetails = it },
             )
         }
-        item(key = "synopsis-providers") {
-            val content = resolvedContent
-            when {
-                !seriesMode && content != null && moviePlan != null &&
-                    (moviePlan.releases.isNotEmpty() || moviePlan.zipPacks.isNotEmpty()) -> {
-                    val progressForMovieLink: (String) -> SavedPlaybackProgress? = { movieLink ->
-                        allProgress["provider:${content.ref.provider.source.author}:${content.ref.provider.value}:$movieLink"]
+        val content = resolvedContent
+        if (seriesMode && content != null && seriesSeasons.isNotEmpty()) {
+            item(key = "synopsis-series-header") {
+                MovyEpisodesHeaderAndControls(
+                    seasons = seriesSeasons,
+                    activeSeasonIndex = activeSeasonIndex,
+                    episodeCount = seasonEpisodes.size,
+                    searchQuery = epSearchQuery,
+                    reverseOrder = epReverseOrder,
+                    isCardView = epCardView,
+                    onSelectSeason = { sIdx ->
+                        val chosen = seriesSeasons.getOrNull(sIdx) ?: return@MovyEpisodesHeaderAndControls
+                        selectedSeasonGroupIndex = chosen.primaryGroupIndex
+                        epSearchQuery = ""
+                        epVisibleCount = 16
+                        expandedEpisodeLink = null
+                    },
+                    onSearchChange = { epSearchQuery = it },
+                    onToggleReverse = { epReverseOrder = !epReverseOrder },
+                    onToggleLayout = { epCardView = it },
+                )
+            }
+            if (filteredEpisodes.isNotEmpty()) {
+                val progressForEpLink: (String) -> SavedPlaybackProgress? = { epLink ->
+                    allProgress["provider:${content.ref.provider.source.author}:${content.ref.provider.value}:$epLink"]
+                }
+                if (epCardView) {
+                    item(key = "synopsis-ep-cards-${activeSeason?.primaryGroupIndex ?: selectedSeasonGroupIndex}") {
+                        MovyEpisodeCardsCarousel(
+                            entries = filteredEpisodes,
+                            tmdbEpisodes = activeTmdbEpisodes,
+                            fallbackArtwork = movie.backdrop.ifBlank { movie.poster },
+                            palette = palette,
+                            progressForLink = progressForEpLink,
+                            onPlay = { target -> launchDirectPlayback(target) },
+                            onDownload = { ep ->
+                                downloadQualityFilter = null
+                                downloadTarget = ep
+                            },
+                            fallbackRuntimeMin = extendedDetails?.runtimeMinutes ?: 0,
+                        )
                     }
-                    MovyMovieWatchSection(
-                        title = movie.title,
-                        moviePlan = moviePlan,
-                        backdropArtwork = movie.backdrop.ifBlank { movie.poster },
-                        fallbackArtwork = movie.poster,
-                        runtimeText = extendedDetails?.runtime.orEmpty(),
+                } else {
+                    itemsIndexed(
+                        items = pagedListEpisodes,
+                        key = { pos, (epNum, ep) -> "single-ep:$activeSeasonNum:$pos:$epNum:${ep.link}" },
+                    ) { _, (epNum, ep) ->
+                        val isExpanded = expandedEpisodeLink == ep.link
+                        MovyEpisodeListRow(
+                            target = ep,
+                            episodeNumber = epNum,
+                            tmdbMeta = activeTmdbEpisodes[epNum],
+                            fallbackArtwork = movie.backdrop.ifBlank { movie.poster },
+                            groupQuality = activeGroupQuality,
+                            palette = palette,
+                            savedProgress = progressForEpLink(ep.link),
+                            expanded = isExpanded,
+                            onToggleExpand = {
+                                expandedEpisodeLink = if (isExpanded) null else ep.link
+                            },
+                            onPlay = { launchDirectPlayback(ep) },
+                            onDownload = {
+                                downloadQualityFilter = null
+                                downloadTarget = ep
+                            },
+                            fallbackRuntimeMin = extendedDetails?.runtimeMinutes ?: 0,
+                            modifier = Modifier.animateItem(),
+                        )
+                    }
+                    if (epSearchQuery.isBlank() && filteredEpisodes.size > pagedListEpisodes.size) {
+                        item(key = "single-ep-load-more") {
+                            MovyLoadMoreButton(onClick = { epVisibleCount += 16 })
+                        }
+                    }
+                }
+            }
+            val seasonZips = activeSeason?.zipPacks.orEmpty()
+            if (seasonZips.isNotEmpty()) {
+                item(key = "synopsis-season-zip") {
+                    MochySeasonZipCard(
+                        heading = "${activeSeason?.label ?: "Season"} · Zip Pack",
+                        zipPacks = seasonZips,
                         palette = palette,
-                        progressForLink = progressForMovieLink,
-                        onPlay = { target -> launchDirectPlayback(target) },
-                        onDownloadRelease = { release, qFilter ->
-                            downloadQualityFilter = qFilter
-                            downloadTarget = release.target.copy(title = release.title)
-                        },
                         onDownloadZip = { pack ->
                             downloadQualityFilter = pack.quality.takeIf { it != "ZIP" }
                             downloadTarget = pack.target.copy(title = pack.label)
                         },
-                        onSelectedReleaseChanged = { selected ->
-                            if (selected.directMedia == null && !isZipOrBatchPack(selected.title, selected.link)) {
-                                manager.prefetchStreams(content.ref.provider, selected.link, selected.type)
-                            }
-                        },
-                        modifier = Modifier.padding(top = 8.dp, bottom = 10.dp),
+                        modifier = Modifier.padding(horizontal = 20.dp, vertical = 10.dp),
                     )
                 }
-                seriesMode && content != null -> {
-                    Column(Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 12.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                        Text(
-                            "Watch & Episodes · ${content.ref.provider.displayName.ifBlank { content.ref.provider.value }}",
-                            color = MomeOnSurface,
-                            style = MaterialTheme.typography.titleLarge.copy(fontWeight = FontWeight.Bold),
+            }
+        } else {
+            item(key = "synopsis-providers") {
+                when {
+                    !seriesMode && content != null && moviePlan != null &&
+                        (moviePlan.releases.isNotEmpty() || moviePlan.zipPacks.isNotEmpty()) -> {
+                        val progressForMovieLink: (String) -> SavedPlaybackProgress? = { movieLink ->
+                            allProgress["provider:${content.ref.provider.source.author}:${content.ref.provider.value}:$movieLink"]
+                        }
+                        MovyMovieWatchSection(
+                            title = movie.title,
+                            moviePlan = moviePlan,
+                            backdropArtwork = movie.backdrop.ifBlank { movie.poster },
+                            fallbackArtwork = movie.poster,
+                            runtimeText = extendedDetails?.runtime.orEmpty(),
+                            palette = palette,
+                            progressForLink = progressForMovieLink,
+                            onPlay = { target -> launchDirectPlayback(target) },
+                            onDownloadRelease = { release, qFilter ->
+                                downloadQualityFilter = qFilter
+                                downloadTarget = release.target.copy(title = release.title)
+                            },
+                            onDownloadZip = { pack ->
+                                downloadQualityFilter = pack.quality.takeIf { it != "ZIP" }
+                                downloadTarget = pack.target.copy(title = pack.label)
+                            },
+                            onSelectedReleaseChanged = { selected ->
+                                if (selected.directMedia == null && !isZipOrBatchPack(selected.title, selected.link)) {
+                                    manager.prefetchStreams(content.ref.provider, selected.link, selected.type)
+                                }
+                            },
+                            modifier = Modifier.padding(top = 8.dp, bottom = 10.dp),
                         )
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .press3DTouchLamp(maxTilt = 4f, pressedScale = 0.98f)
-                                .clip(RoundedCornerShape(18.dp))
-                                .background(if (isMomeLightMode) Color.White else MomeChromeTokens.DarkChromeTint.copy(alpha = 0.86f))
-                                .chromeHairline(18f)
-                                .clickable { onProviderSelect(content.ref) }
-                                .padding(14.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                        ) {
+                    }
+                    !sourceLookupDone -> {
+                        Column(Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 12.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                             Text(
-                                "Open All Seasons & Episodes",
-                                Modifier.weight(1f),
+                                "Watch & Sources",
                                 color = MomeOnSurface,
-                                style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.SemiBold),
+                                style = MaterialTheme.typography.titleLarge.copy(fontWeight = FontWeight.Bold),
                             )
-                            Icon(
-                                painter = painterResource(R.drawable.ic_chevron_right),
-                                contentDescription = null,
-                                tint = MomeMuted,
-                                modifier = Modifier.size(18.dp),
-                            )
+                            SynopsisEpisodeSkeleton()
                         }
                     }
-                }
-                !sourceLookupDone -> {
-                    Column(Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 12.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                        Text(
-                            "Watch & Sources",
-                            color = MomeOnSurface,
-                            style = MaterialTheme.typography.titleLarge.copy(fontWeight = FontWeight.Bold),
-                        )
-                        SynopsisEpisodeSkeleton()
-                    }
-                }
-                else -> {
-                    Column(Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 12.dp)) {
-                        Text(
-                            "Watch & Sources",
-                            Modifier.padding(bottom = 12.dp),
-                            color = MomeOnSurface,
-                            style = MaterialTheme.typography.titleLarge.copy(fontWeight = FontWeight.Bold),
-                        )
-                        StreamPicker(movie, manager, onProviderSelect, palette, activeProvider?.value)
+                    else -> {
+                        Column(Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 12.dp)) {
+                            Text(
+                                "Watch & Sources",
+                                Modifier.padding(bottom = 12.dp),
+                                color = MomeOnSurface,
+                                style = MaterialTheme.typography.titleLarge.copy(fontWeight = FontWeight.Bold),
+                            )
+                            StreamPicker(movie, manager, { picked -> manualSourceRef = picked }, palette, activeProvider?.value)
+                        }
                     }
                 }
             }
         }
         item(key = "synopsis-gallery") {
-            val epStills = remember(resolvedEpisodes) {
-                resolvedEpisodes.values.flatten().mapNotNull { row ->
-                    listOf("still", "image", "thumb", "thumbnail").firstNotNullOfOrNull { k ->
-                        row[k]?.toString()?.takeIf { it.startsWith("http") }
-                    }
-                }.distinct().take(6)
+            val epStills = remember(resolvedEpisodes, activeTmdbEpisodes) {
+                (activeTmdbEpisodes.values.map { it.stillUrl } +
+                    resolvedEpisodes.values.flatten().mapNotNull { row ->
+                        listOf("still", "image", "thumb", "thumbnail").firstNotNullOfOrNull { k ->
+                            row[k]?.toString()
+                        }
+                    }).filter { it.startsWith("http") }.distinct().take(6)
             }
             MovieGallerySection(
                 title = movie.title,
@@ -565,6 +735,21 @@ import dev.mome.nativeapp.Source
                 palette = palette,
             )
         }
+        item(key = "synopsis-cast-info") {
+            val detailsObj = extendedDetails
+            val castMembers = detailsObj?.cast.orEmpty()
+            Column(Modifier.padding(horizontal = 20.dp), verticalArrangement = Arrangement.spacedBy(14.dp)) {
+                if (castMembers.isNotEmpty()) {
+                    CastCards(castMembers)
+                }
+                if (detailsObj != null) {
+                    StructuredInformationCard(detailsObj, palette)
+                    if (detailsObj.wikipediaExtract.isNotBlank() && detailsObj.wikipediaExtract != movie.overview) {
+                        WikipediaArticleCard(detailsObj.wikipediaExtract, detailsObj.wikipediaTitle, palette)
+                    }
+                }
+            }
+        }
     }
 
     if (searchOpen) {
@@ -574,7 +759,7 @@ import dev.mome.nativeapp.Source
             initialProviderValue = activeProvider?.value,
             onSelect = { item ->
                 searchOpen = false
-                onProviderSelect(item)
+                manualSourceRef = item
             },
             onDismiss = { searchOpen = false },
         )
