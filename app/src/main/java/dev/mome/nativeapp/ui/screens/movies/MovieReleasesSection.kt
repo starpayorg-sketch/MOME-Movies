@@ -22,7 +22,9 @@ import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -194,6 +196,7 @@ internal fun MovyMovieWatchSection(
                 },
                 label = "heroReleaseMorph",
             ) { release ->
+                val portalLauncher = LocalSynopsisPlayLauncher.current
                 MovyMovieHeroCard(
                     title = cleanTitle,
                     release = release,
@@ -202,7 +205,7 @@ internal fun MovyMovieWatchSection(
                     runtimeText = runtimeText,
                     savedProgress = resolvedProgress,
                     palette = palette,
-                    onPlay = { onPlay(release.target) },
+                    onPlay = { portalLauncher { onPlay(release.target) } },
                     onDownload = {
                         val filter = release.quality.takeIf { it.isNotBlank() && it != "HD" && it != "Auto" }
                         onDownloadRelease(release, filter)
@@ -261,6 +264,7 @@ internal fun MovyMovieWatchSection(
                 },
                 label = "releaseTierList",
             ) { tierKey ->
+                val portalLauncher = LocalSynopsisPlayLauncher.current
                 val tierItems = remember(releases, tierKey) {
                     if (tierKey == "All") releases
                     else releases.filter { it.quality.equals(tierKey, ignoreCase = true) }
@@ -280,7 +284,7 @@ internal fun MovyMovieWatchSection(
                             },
                             onPlay = {
                                 selectedReleaseId = release.id
-                                onPlay(release.target)
+                                portalLauncher { onPlay(release.target) }
                             },
                             onDownload = {
                                 selectedReleaseId = release.id
@@ -556,11 +560,10 @@ private fun MovyMovieHeroCard(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(7.dp),
                 ) {
-                    Icon(
-                        painter = painterResource(R.drawable.flow_play),
-                        contentDescription = null,
-                        tint = MomeButtonActiveText,
-                        modifier = Modifier.size(13.dp),
+                    MomeCreativeGlyph(
+                        kind = MomeGlyphKind.Play,
+                        color = MomeButtonActiveText,
+                        size = 13.dp,
                     )
                     Text(
                         text = when {
@@ -591,11 +594,10 @@ private fun MovyMovieHeroCard(
                         },
                     contentAlignment = Alignment.Center,
                 ) {
-                    Icon(
-                        painter = painterResource(R.drawable.ic_download),
-                        contentDescription = "Download $title",
-                        tint = MomeButtonTint,
-                        modifier = Modifier.size(15.dp),
+                    MomeCreativeGlyph(
+                        kind = MomeGlyphKind.Download,
+                        color = MomeButtonTint,
+                        size = 15.dp,
                     )
                 }
             }
@@ -610,7 +612,7 @@ private fun MovyQualityFilterRow(
     activeTier: String,
     onSelectTier: (String) -> Unit,
 ) {
-    val haptics = rememberMomeHaptics()
+    val light = isMomeLightMode
     val entries = remember(totalCount, tierCounts) {
         buildList {
             add("All" to "All ($totalCount)")
@@ -619,50 +621,45 @@ private fun MovyQualityFilterRow(
             }
         }
     }
+    val selectedEntry = entries.firstOrNull { it.first == activeTier } ?: entries.first()
+    val trackBg = if (light) Color.Black.copy(alpha = 0.05f) else MomeChromeTokens.DarkChromeTint.copy(alpha = 0.72f)
+    val trackBorder = if (light) Color.Black.copy(alpha = 0.10f) else Color.White.copy(alpha = 0.10f)
+    val pillFill = Brush.horizontalGradient(listOf(MomeButtonTint, MomeButtonTint))
+    val pillBorder = MomeButtonTint.copy(alpha = 0.48f)
 
-    LazyRow(
+    Box(
         modifier = Modifier
             .fillMaxWidth()
-            .springEdge(horizontal = true),
-        contentPadding = PaddingValues(horizontal = 20.dp),
-        horizontalArrangement = Arrangement.spacedBy(8.dp),
+            .horizontalScroll(rememberScrollState())
+            .padding(horizontal = 20.dp),
     ) {
-        items(entries, key = { it.first }) { (key, display) ->
-            val selected = activeTier == key
-            val fill by animateColorAsState(
-                targetValue = if (selected) MomeButtonTint else {
-                    if (isMomeLightMode) Color.White else MomeChromeTokens.DarkChromeTint.copy(alpha = 0.78f)
-                },
-                animationSpec = MomeMotion.quickTween(200),
-                label = "tierFilterBg",
-            )
+        MomeLiquidLensTrack(
+            items = entries,
+            selected = selectedEntry,
+            onSelect = { (key, _) -> onSelectTier(key) },
+            style = MomeLensSegmentStyle(
+                cornerDp = 20f,
+                trackBg = trackBg,
+                trackBorder = trackBorder,
+                pillFill = pillFill,
+                pillBorder = pillBorder,
+                insetDp = 3f,
+                bend = 0.16f,
+                ends = 0.22f,
+                shade = 0.12f,
+                body = 0.07f,
+            ),
+            horizontalArrangement = Arrangement.spacedBy(2.dp),
+        ) { (_, display), selected ->
             val textColor by animateColorAsState(
                 targetValue = if (selected) MomeButtonActiveText else MomeOnSurface.copy(alpha = 0.85f),
-                animationSpec = MomeMotion.quickTween(200),
+                animationSpec = MomeMotion.quickTween(180),
                 label = "tierFilterFg",
             )
-            val border = if (selected) MomeButtonTint.copy(alpha = 0.45f)
-            else if (isMomeLightMode) Color.Black.copy(alpha = 0.10f)
-            else Color.White.copy(alpha = 0.11f)
-
             Box(
                 modifier = Modifier
-                    .height(35.dp)
-                    .press3DTouchLamp(maxTilt = 4f, pressedScale = 0.94f, lampStrength = 0.15f)
-                    .clip(CircleShape)
-                    .background(fill, CircleShape)
-                    .chromeHairline(-1f, color = border)
-                    .clickable(
-                        interactionSource = remember { MutableInteractionSource() },
-                        indication = null,
-                        role = Role.Button,
-                    ) {
-                        if (!selected) {
-                            haptics.play(MomeHapticCue.TICK)
-                            onSelectTier(key)
-                        }
-                    }
-                    .padding(horizontal = 14.dp),
+                    .height(33.dp)
+                    .padding(horizontal = 13.dp),
                 contentAlignment = Alignment.Center,
             ) {
                 Text(
@@ -863,11 +860,10 @@ private fun MovyMovieReleaseRow(
                     },
                 contentAlignment = Alignment.Center,
             ) {
-                Icon(
-                    painter = painterResource(R.drawable.ic_download),
-                    contentDescription = "Download ${release.quality}",
-                    tint = MomeButtonTint,
-                    modifier = Modifier.size(15.dp),
+                MomeCreativeGlyph(
+                    kind = MomeGlyphKind.Download,
+                    color = MomeButtonTint,
+                    size = 15.dp,
                 )
             }
         }
@@ -947,11 +943,10 @@ private fun MovyMovieReleaseRow(
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(7.dp, Alignment.CenterHorizontally),
                     ) {
-                        Icon(
-                            painter = painterResource(R.drawable.flow_play),
-                            contentDescription = null,
-                            tint = MomeButtonActiveText,
-                            modifier = Modifier.size(13.dp),
+                        MomeCreativeGlyph(
+                            kind = MomeGlyphKind.Play,
+                            color = MomeButtonActiveText,
+                            size = 13.dp,
                         )
                         Text(
                             text = "Watch This Source",
@@ -979,11 +974,10 @@ private fun MovyMovieReleaseRow(
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(7.dp, Alignment.CenterHorizontally),
                     ) {
-                        Icon(
-                            painter = painterResource(R.drawable.ic_download),
-                            contentDescription = null,
-                            tint = MomeButtonTint,
-                            modifier = Modifier.size(14.dp),
+                        MomeCreativeGlyph(
+                            kind = MomeGlyphKind.Download,
+                            color = MomeButtonTint,
+                            size = 14.dp,
                         )
                         Text(
                             text = "Download File",

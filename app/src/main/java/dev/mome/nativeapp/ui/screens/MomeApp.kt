@@ -358,7 +358,17 @@ fun MomeApp() {
                 transitionSpec = {
                     val targetTier = targetState.tier
                     val initialTier = initialState.tier
+                    val sharedHeroTransition = targetTier > initialTier &&
+                        (targetState is MomeScreenTarget.TmdbDetail || targetState is MomeScreenTarget.ProviderDetail) &&
+                        MomePosterLaunchRegistry.hasFresh()
                     when {
+                        sharedHeroTransition -> {
+                            fadeIn(tween(110, easing = MomeMotion.FastOutCubic))
+                                .togetherWith(
+                                    scaleOut(targetScale = 0.96f, animationSpec = tween(280, easing = MomeMotion.FastOutCubic)) +
+                                        fadeOut(tween(260, easing = MomeMotion.FastOutCubic)),
+                                )
+                        }
                         targetTier > initialTier -> {
                             (slideInVertically(tween(340, easing = MomeMotion.FastOutCubic)) { it / 7 } +
                                 scaleIn(initialScale = 0.88f, animationSpec = tween(340, easing = MomeMotion.FastOutCubic)) +

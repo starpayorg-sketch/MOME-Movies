@@ -36,8 +36,9 @@ internal fun WatchlistScreen(movies: List<Movie>, providers: List<ProviderConten
             if (isEmpty) {
                 LibraryEmptyState(R.drawable.watch_bookmark, "Your watchlist is empty",
                     "Save a movie or show from its details page.", Modifier.fillMaxSize())
-            } else LazyVerticalGrid(GridCells.Adaptive(100.dp), modifier = Modifier.springEdge(),
-                contentPadding = PaddingValues(horizontal = 18.dp, vertical = 8.dp),
+            } else LazyVerticalGrid(GridCells.Adaptive(100.dp),
+                modifier = Modifier.springEdge(startFadeDp = 10.dp, endFadeDp = 32.dp),
+                contentPadding = PaddingValues(start = 18.dp, end = 18.dp, top = 8.dp, bottom = 108.dp),
                 horizontalArrangement = Arrangement.spacedBy(10.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
                 if (movies.isNotEmpty()) {
                     item(span = { GridItemSpan(maxLineSpan) }) { Text("Movies and shows", style = MaterialTheme.typography.titleMedium) }
@@ -61,8 +62,10 @@ internal fun WatchlistScreen(movies: List<Movie>, providers: List<ProviderConten
 
 @Composable
 internal fun MovieGrid(movies: List<Movie>, onSelect: (Movie) -> Unit) {
-    LazyVerticalGrid(GridCells.Adaptive(100.dp), modifier = Modifier.springEdge(),
-        contentPadding = PaddingValues(18.dp), horizontalArrangement = Arrangement.spacedBy(10.dp),
+    LazyVerticalGrid(GridCells.Adaptive(100.dp),
+        modifier = Modifier.springEdge(startFadeDp = 10.dp, endFadeDp = 32.dp),
+        contentPadding = PaddingValues(start = 18.dp, end = 18.dp, top = 12.dp, bottom = 96.dp),
+        horizontalArrangement = Arrangement.spacedBy(10.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp)) {
         items(movies, key = { it.id }) { movie ->
             Column(Modifier.animateItem()) {

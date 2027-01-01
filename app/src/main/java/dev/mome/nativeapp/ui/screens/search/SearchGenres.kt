@@ -57,8 +57,8 @@ internal enum class SearchGenre(val title: String, @param:DrawableRes val artwor
 internal fun SearchGenreGrid(onSelect: (SearchGenre) -> Unit) {
     LazyVerticalGrid(
         columns = GridCells.Fixed(2),
-        modifier = Modifier.fillMaxSize().springEdge(),
-        contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 2.dp, bottom = 18.dp),
+        modifier = Modifier.fillMaxSize().springEdge(startFadeDp = 8.dp, endFadeDp = 32.dp),
+        contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 6.dp, bottom = 96.dp),
         horizontalArrangement = Arrangement.spacedBy(12.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
@@ -145,8 +145,11 @@ internal fun SearchGenreScreen(genre: SearchGenre, onBack: () -> Unit, onSelectM
                 val selected = type == value
                 Text(
                     text,
-                    Modifier.clip(CircleShape).background(if (selected) SearchAccent else SearchSurface)
-                        .pressAction { type = value }.padding(horizontal = 14.dp, vertical = 8.dp),
+                    Modifier
+                        .pressAction(tiltDeg = 4f) { type = value }
+                        .clip(CircleShape)
+                        .background(if (selected) SearchAccent else SearchSurface)
+                        .padding(horizontal = 14.dp, vertical = 8.dp),
                     color = if (selected) Color.Black else Color.White, fontSize = 14.sp, fontWeight = FontWeight.SemiBold,
                 )
             }
@@ -154,8 +157,8 @@ internal fun SearchGenreScreen(genre: SearchGenre, onBack: () -> Unit, onSelectM
         key(type) {
             LazyVerticalGrid(
                 columns = GridCells.Adaptive(98.dp),
-                modifier = Modifier.fillMaxSize().springEdge(),
-                contentPadding = PaddingValues(16.dp),
+                modifier = Modifier.fillMaxSize().springEdge(startFadeDp = 10.dp, endFadeDp = 32.dp),
+                contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 12.dp, bottom = 96.dp),
                 horizontalArrangement = Arrangement.spacedBy(10.dp),
                 verticalArrangement = Arrangement.spacedBy(14.dp),
             ) {

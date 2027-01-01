@@ -1,5 +1,6 @@
 package dev.mome.nativeapp.ui.screens
 
+import android.os.SystemClock
 import androidx.compose.animation.core.CubicBezierEasing
 import androidx.compose.animation.core.Easing
 import androidx.compose.animation.core.FiniteAnimationSpec
@@ -7,6 +8,9 @@ import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.runtime.Immutable
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Rect
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.IntSize
@@ -90,4 +94,111 @@ internal fun smoothstepF(edge0: Float, edge1: Float, x: Float): Float {
     val span = (edge1 - edge0).coerceAtLeast(1e-5f)
     val t = ((x - edge0) / span).coerceIn(0f, 1f)
     return t * t * (3f - 2f * t)
+}
+
+@Immutable
+internal data class PosterLaunchOrigin(
+    val id: Long,
+    val artwork: String,
+    val rootRect: Rect,
+    val cornerRadiusDp: Float = 14f,
+    val timestampMs: Long = SystemClock.uptimeMillis(),
+)
+
+/**
+ * Coordinates card-to-hero shared element unfurl transitions across navigation steps.
+ */
+internal object MomePosterLaunchRegistry {
+    @Volatile
+    private var nextId: Long = 1L
+
+    @Volatile
+    private var pending: PosterLaunchOrigin? = null
+
+    fun record(rect: Rect?, cornerRadiusDp: Float = 14f, artwork: String = "") {
+        if (rect == null || rect.width < 8f || rect.height < 8f) return
+        pending = PosterLaunchOrigin(
+            id = nextId++,
+            artwork = artwork,
+            rootRect = rect,
+            cornerRadiusDp = cornerRadiusDp,
+            timestampMs = SystemClock.uptimeMillis(),
+        )
+    }
+
+    fun hasFresh(maxAgeMs: Long = 1_000L): Boolean {
+        val item = pending ?: return false
+        return (SystemClock.uptimeMillis() - item.timestampMs) <= maxAgeMs
+    }
+
+    fun consumeFresh(maxAgeMs: Long = 1_000L): PosterLaunchOrigin? {
+        val item = pending ?: return null
+        pending = null
+        return item.takeIf { (SystemClock.uptimeMillis() - it.timestampMs) <= maxAgeMs }
+    }
+}
+
+@Immutable
+internal data class PlayPortalSnapshot(
+    val id: Long,
+    val title: String,
+    val artwork: String,
+    val stickerUrl: String?,
+    val stickerRect: Rect?,
+    val playOrigin: Offset,
+    val accentColor: Color,
+    val timestampMs: Long = SystemClock.uptimeMillis(),
+)
+
+/**
+ * Coordinates hero wordmark/sticker handoff from Movie Page portal ignition into the loading overlay.
+ */
+internal object MomePlayPortalRegistry {
+    @Volatile
+    private var nextId: Long = 1L
+
+    @Volatile
+    private var pending: PlayPortalSnapshot? = null
+
+    fun record(
+        title: String,
+        artwork: String,
+        stickerUrl: String?,
+        stickerRect: Rect?,
+        playOrigin: Offset,
+        accentColor: Color,
+    ): PlayPortalSnapshot {
+        val snap = PlayPortalSnapshot(
+            id = nextId++,
+            title = title,
+            artwork = artwork,
+            stickerUrl = stickerUrl,
+            stickerRect = stickerRect?.takeIf { it.width > 4f && it.height > 4f },
+            playOrigin = playOrigin,
+            accentColor = accentColor,
+            timestampMs = SystemClock.uptimeMillis(),
+        )
+        pending = snap
+        return snap
+    }
+
+    fun hasFresh(maxAgeMs: Long = 1_600L): Boolean {
+        val item = pending ?: return false
+        return (SystemClock.uptimeMillis() - item.timestampMs) <= maxAgeMs
+    }
+
+    fun peekFresh(maxAgeMs: Long = 1_600L): PlayPortalSnapshot? {
+        val item = pending ?: return null
+        return item.takeIf { (SystemClock.uptimeMillis() - it.timestampMs) <= maxAgeMs }
+    }
+
+    fun consumeFresh(maxAgeMs: Long = 1_600L): PlayPortalSnapshot? {
+        val item = pending ?: return null
+        pending = null
+        return item.takeIf { (SystemClock.uptimeMillis() - it.timestampMs) <= maxAgeMs }
+    }
+
+    fun clear() {
+        pending = null
+    }
 }

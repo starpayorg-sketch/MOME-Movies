@@ -5,21 +5,84 @@ import androidx.compose.animation.core.spring
 import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clipToBounds
+import androidx.compose.ui.draw.drawWithCache
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.BlendMode
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.CompositingStrategy
 import androidx.compose.ui.graphics.TransformOrigin
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.nestedscroll.*
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.Velocity
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 import kotlin.math.abs
 
+/**
+ * Applies smoothstep alpha feathering along scrollable viewport edges so scrolled items
+ * dissolve cleanly instead of stopping at a hard rectangular clip.
+ */
+internal fun Modifier.momeEdgeFade(
+    horizontal: Boolean,
+    startFadeDp: Dp = if (horizontal) 14.dp else 0.dp,
+    endFadeDp: Dp = if (horizontal) 22.dp else 28.dp,
+): Modifier {
+    if (startFadeDp <= 0.dp && endFadeDp <= 0.dp) return this
+    return this
+        .graphicsLayer { compositingStrategy = CompositingStrategy.Offscreen }
+        .drawWithCache {
+            val dim = if (horizontal) size.width else size.height
+            if (dim <= 2f) {
+                onDrawWithContent { drawContent() }
+            } else {
+                val startFrac = (startFadeDp.toPx() / dim).coerceIn(0f, 0.22f)
+                val endFrac = (endFadeDp.toPx() / dim).coerceIn(0f, 0.28f)
+                val stops = buildList<Pair<Float, Color>> {
+                    if (startFrac > 0.002f) {
+                        add(0f to Color.Transparent)
+                        val steps = 6
+                        for (s in 1..steps) {
+                            val t = s / steps.toFloat()
+                            val eased = t * t * (3f - 2f * t)
+                            add((t * startFrac) to Color.Black.copy(alpha = eased))
+                        }
+                    } else {
+                        add(0f to Color.Black)
+                    }
+                    if (endFrac > 0.002f) {
+                        val edgeStart = (1f - endFrac).coerceAtLeast(startFrac + 0.02f)
+                        add(edgeStart to Color.Black)
+                        val steps = 7
+                        for (s in 1..steps) {
+                            val t = s / steps.toFloat()
+                            val rem = 1f - t
+                            val eased = rem * rem * (3f - 2f * rem)
+                            add((edgeStart + t * (1f - edgeStart)) to Color.Black.copy(alpha = eased))
+                        }
+                    } else {
+                        add(1f to Color.Black)
+                    }
+                }.toTypedArray()
+                val mask = if (horizontal) Brush.horizontalGradient(*stops) else Brush.verticalGradient(*stops)
+                onDrawWithContent {
+                    drawContent()
+                    drawRect(mask, blendMode = BlendMode.DstIn)
+                }
+            }
+        }
+}
+
 @Composable
 internal fun Modifier.springEdge(
     horizontal: Boolean = false,
     anchorTop: Boolean = false,
+    fadeEdges: Boolean = true,
+    startFadeDp: Dp = if (horizontal) 14.dp else 0.dp,
+    endFadeDp: Dp = if (horizontal) 22.dp else 30.dp,
 ): Modifier {
     val scope = rememberCoroutineScope()
     val limit = with(LocalDensity.current) { 112.dp.toPx() }
@@ -65,16 +128,20 @@ internal fun Modifier.springEdge(
             }
         }
     }
-    return clipToBounds().nestedScroll(connection).graphicsLayer {
-        when {
-            horizontal -> translationX = offset
-            anchorTop && offset > 0f -> {
-                val stretch = (offset / limit).coerceIn(0f, 1f)
-                transformOrigin = TransformOrigin(0.5f, 0f)
-                scaleX = 1f + stretch * 0.025f
-                scaleY = 1f + stretch * 0.075f
+    val edgeFader = if (fadeEdges) Modifier.momeEdgeFade(horizontal, startFadeDp, endFadeDp) else Modifier
+    return clipToBounds()
+        .then(edgeFader)
+        .nestedScroll(connection)
+        .graphicsLayer {
+            when {
+                horizontal -> translationX = offset
+                anchorTop && offset > 0f -> {
+                    val stretch = (offset / limit).coerceIn(0f, 1f)
+                    transformOrigin = TransformOrigin(0.5f, 0f)
+                    scaleX = 1f + stretch * 0.025f
+                    scaleY = 1f + stretch * 0.075f
+                }
+                else -> translationY = offset
             }
-            else -> translationY = offset
         }
-    }
 }

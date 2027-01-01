@@ -941,6 +941,7 @@ private fun ThemeModeSelector(
                 modifier = Modifier
                     .weight(1f)
                     .height(44.dp)
+                    .pressAction(tiltDeg = 4.5f) { onSelectLightMode(isLight) }
                     .clip(RoundedCornerShape(12.dp))
                     .background(containerBg)
                     .border(
@@ -948,7 +949,6 @@ private fun ThemeModeSelector(
                         if (selected) MomeOnSurface.copy(alpha = 0.25f) else MomeEdge,
                         RoundedCornerShape(12.dp),
                     )
-                    .pressAction { onSelectLightMode(isLight) }
                     .padding(horizontal = 12.dp),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.Center,

@@ -401,53 +401,45 @@ internal fun MovyEpisodesHeaderAndControls(
                 )
             }
 
-            // List / Card layout segmented pill toggle
-            Row(
-                modifier = Modifier
-                    .height(40.dp)
-                    .clip(CircleShape)
-                    .background(pillBg, CircleShape)
-                    .border(0.75.dp, pillBorder, CircleShape)
-                    .padding(3.dp),
-                verticalAlignment = Alignment.CenterVertically,
+            // List / Card layout segmented pill toggle with optical liquid refraction lens
+            val layoutItems = remember { listOf(false to MovyGlyph.LayoutList, true to MovyGlyph.LayoutCard) }
+            val activeLayoutItem = if (isCardView) layoutItems[1] else layoutItems[0]
+            val activeFill = MomeButtonTint
+            val activeGlyphTint = MomeButtonActiveText
+            MomeLiquidLensTrack(
+                items = layoutItems,
+                selected = activeLayoutItem,
+                onSelect = { (cardMode, _) ->
+                    context.getSharedPreferences("style", 0).edit()
+                        .putString("episodes_view", if (cardMode) "card" else "list")
+                        .apply()
+                    onToggleLayout(cardMode)
+                },
+                style = MomeLensSegmentStyle(
+                    cornerDp = 20f,
+                    trackBg = pillBg,
+                    trackBorder = pillBorder,
+                    pillFill = Brush.horizontalGradient(listOf(activeFill, activeFill)),
+                    pillBorder = activeFill.copy(alpha = 0.48f),
+                    insetDp = 3f,
+                    bend = 0.14f,
+                    ends = 0.18f,
+                    shade = 0.10f,
+                    body = 0.06f,
+                ),
+                modifier = Modifier.height(40.dp),
                 horizontalArrangement = Arrangement.spacedBy(2.dp),
-            ) {
-                val activeFill = MomeButtonTint
-                val activeGlyphTint = MomeButtonActiveText
-                listOf(false to MovyGlyph.LayoutList, true to MovyGlyph.LayoutCard).forEach { (cardMode, glyph) ->
-                    val active = isCardView == cardMode
-                    val segmentBg by animateColorAsState(
-                        targetValue = if (active) activeFill else Color.Transparent,
-                        animationSpec = MomeMotion.quickTween(180),
-                        label = "epLayoutBg",
-                    )
-                    val segmentTint by animateColorAsState(
-                        targetValue = if (active) activeGlyphTint else MomeMuted,
-                        animationSpec = MomeMotion.quickTween(180),
-                        label = "epLayoutTint",
-                    )
-                    Box(
-                        modifier = Modifier
-                            .size(width = 36.dp, height = 34.dp)
-                            .clip(CircleShape)
-                            .background(segmentBg, CircleShape)
-                            .clickable(
-                                interactionSource = remember { MutableInteractionSource() },
-                                indication = null,
-                                role = Role.Button,
-                            ) {
-                                if (!active) {
-                                    haptics.play(MomeHapticCue.TICK)
-                                    context.getSharedPreferences("style", 0).edit()
-                                        .putString("episodes_view", if (cardMode) "card" else "list")
-                                        .apply()
-                                    onToggleLayout(cardMode)
-                                }
-                            },
-                        contentAlignment = Alignment.Center,
-                    ) {
-                        MovyControlGlyph(kind = glyph, color = segmentTint, modifier = Modifier.size(16.dp))
-                    }
+            ) { (_, glyph), active ->
+                val segmentTint by animateColorAsState(
+                    targetValue = if (active) activeGlyphTint else MomeMuted,
+                    animationSpec = MomeMotion.quickTween(180),
+                    label = "epLayoutTint",
+                )
+                Box(
+                    modifier = Modifier.size(width = 36.dp, height = 34.dp),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    MovyControlGlyph(kind = glyph, color = segmentTint, modifier = Modifier.size(16.dp))
                 }
             }
         }
@@ -766,6 +758,7 @@ internal fun MovyEpisodeListRow(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
+                    val portalLauncher = LocalSynopsisPlayLauncher.current
                     Row(
                         modifier = Modifier
                             .height(36.dp)
@@ -778,17 +771,16 @@ internal fun MovyEpisodeListRow(
                                 role = Role.Button,
                             ) {
                                 haptics.play(MomeHapticCue.PLAY)
-                                onPlay()
+                                portalLauncher { onPlay() }
                             }
                             .padding(horizontal = 16.dp),
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(7.dp),
                     ) {
-                        Icon(
-                            painter = painterResource(R.drawable.flow_play),
-                            contentDescription = "Play $displayTitle",
-                            tint = MomeButtonActiveText,
-                            modifier = Modifier.size(14.dp),
+                        MomeCreativeGlyph(
+                            kind = MomeGlyphKind.Play,
+                            color = MomeButtonActiveText,
+                            size = 14.dp,
                         )
                         Text(
                             text = "Play",
@@ -816,11 +808,10 @@ internal fun MovyEpisodeListRow(
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(6.dp),
                     ) {
-                        Icon(
-                            painter = painterResource(R.drawable.ic_download),
-                            contentDescription = "Download $displayTitle",
-                            tint = MomeButtonTint,
-                            modifier = Modifier.size(15.dp),
+                        MomeCreativeGlyph(
+                            kind = MomeGlyphKind.Download,
+                            color = MomeButtonTint,
+                            size = 15.dp,
                         )
                         Text(
                             text = "Download",
@@ -875,6 +866,8 @@ internal fun MovyEpisodeCardItem(
             .build()
     }
 
+    val portalLauncher = LocalSynopsisPlayLauncher.current
+
     Box(
         modifier = modifier
             .width(304.dp)
@@ -889,7 +882,7 @@ internal fun MovyEpisodeCardItem(
                 role = Role.Button,
             ) {
                 haptics.play(MomeHapticCue.PLAY)
-                onPlay()
+                portalLauncher { onPlay() }
             },
     ) {
         if (stillUrl.isNotBlank()) {
@@ -952,11 +945,10 @@ internal fun MovyEpisodeCardItem(
                 },
             contentAlignment = Alignment.Center,
         ) {
-            Icon(
-                painter = painterResource(R.drawable.ic_download),
-                contentDescription = "Download $displayTitle",
-                tint = Color.White,
-                modifier = Modifier.size(16.dp),
+            MomeCreativeGlyph(
+                kind = MomeGlyphKind.Download,
+                color = Color.White,
+                size = 16.dp,
             )
         }
 

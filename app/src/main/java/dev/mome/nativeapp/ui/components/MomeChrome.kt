@@ -697,7 +697,11 @@ internal fun ProviderDrawerPanel(
 @Composable
 private fun DrawerAction(title: String, icon: String, onClick: () -> Unit) {
     Row(
-        Modifier.fillMaxWidth().clip(MomeCardShape).pressAction(onClick = onClick).padding(horizontal = 21.dp, vertical = 15.dp),
+        Modifier
+            .fillMaxWidth()
+            .pressAction(tiltDeg = 4.5f, onClick = onClick)
+            .clip(MomeCardShape)
+            .padding(horizontal = 21.dp, vertical = 15.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         MomeIcon(icon, size = 22.dp, color = MomeMuted)

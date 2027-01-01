@@ -81,6 +81,7 @@ import androidx.compose.ui.draw.drawWithCache
 import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.BlendMode
 import androidx.compose.ui.graphics.Brush
@@ -99,7 +100,9 @@ import androidx.compose.ui.graphics.painter.ColorPainter
 import androidx.compose.ui.graphics.rememberGraphicsLayer
 import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.layout.boundsInRoot
 import androidx.compose.ui.layout.layout
+import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
@@ -517,10 +520,18 @@ private fun MochyHeroSlidePage(
     val context = LocalContext.current
     val haptics = rememberMomeHaptics()
     var loadingArt by remember(slide.imageUrl) { mutableStateOf(slide.imageUrl.isNotBlank()) }
+    var heroMediaBounds by remember { mutableStateOf<Rect?>(null) }
     val washTarget = if (dynamicBg && palette != null) palette.wash else MomeBlack
 
     MochyPageWipe(pageOffset = pageOffset, curve = wipeCurve, blur = edgeBlur) {
-        Box(Modifier.fillMaxSize().pageMediaDrift(pageOffset)) {
+        Box(
+            Modifier
+                .fillMaxSize()
+                .onGloballyPositioned { coords ->
+                    if (coords.isAttached) heroMediaBounds = coords.boundsInRoot()
+                }
+                .pageMediaDrift(pageOffset),
+        ) {
             if (loadingArt) HomeArtworkSkeleton(Modifier.matchParentSize())
             val request = remember(slide.imageUrl, context) {
                 ImageRequest.Builder(context)
@@ -581,6 +592,7 @@ private fun MochyHeroSlidePage(
                 pillSubLabel = null,
                 onPillClick = {
                     haptics.play(MomeHapticCue.PLAY)
+                    MomePosterLaunchRegistry.record(heroMediaBounds, cornerRadiusDp = 0f, artwork = slide.imageUrl)
                     slide.onOpen()
                 },
                 modifier = Modifier
@@ -598,20 +610,29 @@ private fun BoxScope.MochyHeroScrims(washTarget: Color) {
             .matchParentSize()
             .drawWithCache {
                 val topEnd = 0.24f
-                val bottomStart = 0.48f
-                val bottomEnd = 0.985f
-                val scrim = Brush.verticalGradient(
+                val topScrim = Brush.verticalGradient(
                     0f to heroScrimBlack(0.68f),
                     0.5f * topEnd to heroScrimBlack(0.32f),
                     topEnd to heroScrimBlack(0f),
-                    bottomStart to Color.Transparent,
-                    bottomStart + 0.46f * (bottomEnd - bottomStart) to washTarget.copy(alpha = 0.62f),
-                    bottomEnd to washTarget,
-                    1f to washTarget,
+                    1f to Color.Transparent,
                     startY = 0f,
                     endY = size.height,
                 )
-                onDrawBehind { drawRect(scrim) }
+                val bottomWash = Brush.verticalGradient(
+                    *smoothstepColorStops(
+                        color = washTarget,
+                        startFrac = 0.46f,
+                        fullFrac = 0.99f,
+                        peakAlpha = 1f,
+                        steps = 12,
+                    ),
+                    startY = 0f,
+                    endY = size.height,
+                )
+                onDrawBehind {
+                    drawRect(topScrim)
+                    drawRect(bottomWash)
+                }
             },
     )
 }
@@ -1296,6 +1317,7 @@ private fun MochyGachaPage(
             val focus = unit * GachaFocusSize
             val coverShape = RoundedCornerShape(unit * GachaCornerRadius)
             val count = candidates.size
+            var focusPosterBounds by remember { mutableStateOf<Rect?>(null) }
 
             Box(
                 modifier = Modifier
@@ -1499,6 +1521,9 @@ private fun MochyGachaPage(
                     .align(Alignment.TopEnd)
                     .offset(x = unit * GachaOverhang, y = unit * GachaCenterY - focus / 2)
                     .size(focus)
+                    .onGloballyPositioned { coords ->
+                        if (coords.isAttached) focusPosterBounds = coords.boundsInRoot()
+                    }
                     .clickable(
                         interactionSource = remember { MutableInteractionSource() },
                         indication = null,
@@ -1535,6 +1560,11 @@ private fun MochyGachaPage(
                 onPillClick = {
                     if (picked) {
                         haptics.play(MomeHapticCue.PLAY)
+                        MomePosterLaunchRegistry.record(
+                            rect = focusPosterBounds,
+                            cornerRadiusDp = (unit * GachaCornerRadius).value,
+                            artwork = result!!.imageUrl,
+                        )
                         result!!.onOpen()
                     } else {
                         onRoll()

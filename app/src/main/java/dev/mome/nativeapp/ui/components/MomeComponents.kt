@@ -46,8 +46,12 @@ internal fun Modifier.pressAction(
 ): Modifier = composed {
     val source = remember { MutableInteractionSource() }
     val haptics = rememberMomeHaptics()
+    val useLamp = enabled && (tiltDeg > 0f || lampStrength > 0f)
     this
-        .press3DTouchLamp(maxTilt = tiltDeg, pressedScale = 0.97f, lampStrength = lampStrength, enabled = enabled)
+        .let {
+            if (useLamp) it.press3DTouchLamp(maxTilt = tiltDeg, pressedScale = 0.97f, lampStrength = lampStrength, enabled = true)
+            else it
+        }
         .clickable(
             interactionSource = source,
             indication = null,

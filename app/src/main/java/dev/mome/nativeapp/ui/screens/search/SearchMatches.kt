@@ -16,9 +16,12 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.rotate
+import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.layout.boundsInRoot
+import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.unit.dp
@@ -146,7 +149,10 @@ internal fun SearchMatches(
         if (!showTopResult && status.isNotEmpty()) {
             Text(status, Modifier.padding(horizontal = 20.dp, vertical = 8.dp), color = MaterialTheme.colorScheme.onSurfaceVariant)
         }
-        LazyColumn(Modifier.springEdge().fillMaxSize(), contentPadding = PaddingValues(bottom = 18.dp)) {
+        LazyColumn(
+            Modifier.springEdge(startFadeDp = 8.dp, endFadeDp = 32.dp).fillMaxSize(),
+            contentPadding = PaddingValues(bottom = 96.dp),
+        ) {
             if (top != null) item(key = "top-result") {
                 Column(Modifier.padding(horizontal = 16.dp)) {
                     TitleResultHeader("Top Result")
@@ -251,6 +257,7 @@ private fun TopTitleResult(item: TitleResult) {
 @Composable
 internal fun PosterCard(title: String, image: String, modifier: Modifier = Modifier.width(132.dp), open: () -> Unit) {
     val context = LocalContext.current
+    var posterBounds by remember { mutableStateOf<Rect?>(null) }
     val request = remember(image, context) {
         ImageRequest.Builder(context)
             .data(image)
@@ -258,11 +265,25 @@ internal fun PosterCard(title: String, image: String, modifier: Modifier = Modif
             .crossfade(140)
             .build()
     }
-    Column(modifier.clip(MomeArtShape).pressAction(tiltDeg = 6.5f, lampStrength = 0.15f, onClick = open)) {
+    Column(
+        modifier
+            .pressAction(
+                tiltDeg = 6.5f,
+                lampStrength = 0f,
+                onClick = {
+                    MomePosterLaunchRegistry.record(posterBounds, cornerRadiusDp = 14f, artwork = image)
+                    open()
+                },
+            ),
+    ) {
         Box(
             Modifier
                 .fillMaxWidth()
                 .aspectRatio(2f / 3f)
+                .onGloballyPositioned { coords ->
+                    if (coords.isAttached) posterBounds = coords.boundsInRoot()
+                }
+                .press3DTouchLamp(maxTilt = 0f, pressedScale = 1f, hoverLiftScale = 1f, lampStrength = 0.16f)
                 .clip(MomeArtShape)
                 .background(MomeSurface)
                 .chromeHairline(cornerRadiusDp = 14f),

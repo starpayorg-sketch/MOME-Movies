@@ -100,8 +100,8 @@ internal fun ProviderGenreScreen(
             else -> key(filter) {
                 LazyVerticalGrid(
                     columns = if (browseGenres) GridCells.Fixed(2) else GridCells.Adaptive(100.dp),
-                    modifier = Modifier.fillMaxSize().springEdge(),
-                    contentPadding = PaddingValues(start = 18.dp, end = 18.dp, bottom = 20.dp),
+                    modifier = Modifier.fillMaxSize().springEdge(startFadeDp = 10.dp, endFadeDp = 32.dp),
+                    contentPadding = PaddingValues(start = 18.dp, end = 18.dp, top = 8.dp, bottom = 96.dp),
                     horizontalArrangement = Arrangement.spacedBy(10.dp),
                     verticalArrangement = Arrangement.spacedBy(12.dp),
                 ) {

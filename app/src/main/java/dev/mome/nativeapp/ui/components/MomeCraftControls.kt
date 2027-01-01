@@ -16,12 +16,14 @@ import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.background
 import androidx.compose.foundation.gestures.Orientation
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.draggable
 import androidx.compose.foundation.gestures.rememberDraggableState
 import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -31,14 +33,18 @@ import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.selection.toggleable
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.Stable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateListOf
+import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -47,12 +53,14 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.composed
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.draw.drawWithCache
 import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.BlendMode
 import androidx.compose.ui.graphics.Brush
@@ -69,7 +77,10 @@ import androidx.compose.ui.graphics.drawscope.withTransform
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.input.pointer.PointerEventPass
+import androidx.compose.ui.input.pointer.PointerEventType
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.layout.positionInParent
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalView
@@ -259,63 +270,110 @@ internal fun Modifier.press3DTouchLamp(
     maxTilt: Float = 6.5f,
     pressedScale: Float = 0.97f,
     lampStrength: Float = 0.16f,
+    hoverLiftScale: Float = 1.014f,
     enabled: Boolean = true,
 ): Modifier = composed {
     if (!enabled) return@composed this
+    val light = isMomeLightMode
     val scope = rememberCoroutineScope()
     val press = remember { Animatable(0f) }
+    val hover = remember { Animatable(0f) }
     val holder = remember { PressLampHolder() }
 
     this
-        .pointerInput(Unit) {
+        .pointerInput(enabled) {
+            val slop = viewConfiguration.touchSlop
             awaitPointerEventScope {
                 while (true) {
-                    val down = awaitPointerEvent(PointerEventPass.Initial)
-                        .changes.firstOrNull { it.pressed } ?: continue
+                    val ev = awaitPointerEvent(PointerEventPass.Initial)
+                    val change = ev.changes.firstOrNull() ?: continue
                     val size = this.size
                     if (size.width > 0 && size.height > 0) {
-                        holder.touchPx = down.position
-                        holder.normalized = Offset(
-                            x = ((down.position.x / size.width) * 2f - 1f).coerceIn(-1f, 1f),
-                            y = ((down.position.y / size.height) * 2f - 1f).coerceIn(-1f, 1f),
-                        )
                         holder.bounds = size
                     }
-                    scope.launch { press.animateTo(1f, MomeMotion.PressTilt) }
-                    while (true) {
-                        val ev = awaitPointerEvent(PointerEventPass.Initial)
-                        val active = ev.changes.firstOrNull { it.id == down.id && it.pressed } ?: break
-                        holder.touchPx = active.position
+                    when (ev.type) {
+                        PointerEventType.Enter -> {
+                            holder.touchPx = change.position
+                            scope.launch { hover.animateTo(1f, MomeMotion.Snappy) }
+                        }
+                        PointerEventType.Move -> {
+                            if (change.pressed) {
+                                holder.touchPx = change.position
+                            } else if (hover.value > 0f || hover.targetValue > 0f) {
+                                holder.touchPx = change.position
+                                if (size.width > 0 && size.height > 0) {
+                                    holder.normalized = Offset(
+                                        x = ((change.position.x / size.width) * 2f - 1f).coerceIn(-1f, 1f),
+                                        y = ((change.position.y / size.height) * 2f - 1f).coerceIn(-1f, 1f),
+                                    )
+                                }
+                            }
+                        }
+                        PointerEventType.Exit -> {
+                            scope.launch { hover.animateTo(0f, MomeMotion.Snappy) }
+                        }
+                        PointerEventType.Press -> {
+                            val down = ev.changes.firstOrNull { it.pressed } ?: continue
+                            val startPos = down.position
+                            holder.touchPx = startPos
+                            if (size.width > 0 && size.height > 0) {
+                                holder.normalized = Offset(
+                                    x = ((startPos.x / size.width) * 2f - 1f).coerceIn(-1f, 1f),
+                                    y = ((startPos.y / size.height) * 2f - 1f).coerceIn(-1f, 1f),
+                                )
+                            }
+                            scope.launch { press.animateTo(1f, MomeMotion.PressTilt) }
+                            var dragCancelled = false
+                            while (true) {
+                                val nextEv = awaitPointerEvent(PointerEventPass.Initial)
+                                val active = nextEv.changes.firstOrNull { it.id == down.id } ?: break
+                                if (!active.pressed) break
+                                holder.touchPx = active.position
+                                val moved = abs(active.position.x - startPos.x) > slop * 1.4f ||
+                                    abs(active.position.y - startPos.y) > slop * 1.4f
+                                if (!dragCancelled && (moved || active.isConsumed)) {
+                                    dragCancelled = true
+                                    scope.launch { press.animateTo(0f, MomeMotion.PressTilt) }
+                                }
+                            }
+                            scope.launch { press.animateTo(0f, MomeMotion.PressTilt) }
+                        }
                     }
-                    scope.launch { press.animateTo(0f, MomeMotion.PressTilt) }
                 }
             }
         }
         .graphicsLayer {
-            val t = press.value
-            if (t > 0.002f) {
-                val s = 1f - (1f - pressedScale) * t
+            val p = press.value.coerceIn(0f, 1f)
+            val h = hover.value.coerceIn(0f, 1f) * (1f - p)
+            if (p > 0.002f || h > 0.002f) {
+                val lift = 1f + (hoverLiftScale - 1f) * h
+                val s = lerp(lift, pressedScale, p)
                 scaleX = s
                 scaleY = s
-                rotationX = -holder.normalized.y * maxTilt * t
-                rotationY = holder.normalized.x * maxTilt * t
+                val tiltAmt = p + h * 0.28f
+                rotationX = -holder.normalized.y * maxTilt * tiltAmt
+                rotationY = holder.normalized.x * maxTilt * tiltAmt
                 cameraDistance = (holder.bounds.width.takeIf { it > 0 }?.toFloat() ?: 900f) * 3f
                 transformOrigin = TransformOrigin.Center
             }
         }
         .drawWithCache {
-            val reach = maxOf(size.maxDimension * 0.85f, 44.dp.toPx())
+            val reach = maxOf(size.maxDimension * 1.18f, 64.dp.toPx())
+            val effectiveStrength = if (light) lampStrength * 0.65f else lampStrength
+            val lampColor = if (light) Color.Black else Color.White
             val lamp = Brush.radialGradient(
-                0f to Color.White.copy(alpha = lampStrength),
-                0.38f to Color.White.copy(alpha = lampStrength * 0.55f),
-                0.75f to Color.White.copy(alpha = lampStrength * 0.14f),
+                0f to lampColor.copy(alpha = effectiveStrength),
+                0.22f to lampColor.copy(alpha = effectiveStrength * 0.72f),
+                0.45f to lampColor.copy(alpha = effectiveStrength * 0.36f),
+                0.70f to lampColor.copy(alpha = effectiveStrength * 0.11f),
+                0.88f to lampColor.copy(alpha = effectiveStrength * 0.02f),
                 1f to Color.Transparent,
                 center = Offset.Zero,
                 radius = reach.coerceAtLeast(1f),
             )
             onDrawWithContent {
                 drawContent()
-                val lit = press.value.coerceIn(0f, 1f)
+                val lit = maxOf(press.value.coerceIn(0f, 1f), hover.value.coerceIn(0f, 1f) * 0.55f)
                 if (lit > 0.005f && lampStrength > 0f) {
                     val touch = holder.touchPx
                     translate(touch.x, touch.y) {
@@ -384,12 +442,14 @@ internal fun MomeOdometerText(
     fontSize: TextUnit = 12.sp,
     fontWeight: FontWeight = FontWeight.SemiBold,
     color: Color = Color.White,
+    animateOnEntry: Boolean = false,
+    staggerMs: Int = 34,
     modifier: Modifier = Modifier,
 ) {
     Row(verticalAlignment = Alignment.CenterVertically, modifier = modifier) {
         value.forEachIndexed { idx, ch ->
             if (ch.isDigit()) {
-                OdometerDigitCell(ch.digitToInt(), fontSize, fontWeight, color, idx)
+                OdometerDigitCell(ch.digitToInt(), fontSize, fontWeight, color, idx, animateOnEntry, staggerMs)
             } else {
                 Text(
                     text = ch.toString(),
@@ -409,17 +469,27 @@ private fun OdometerDigitCell(
     fontWeight: FontWeight,
     color: Color,
     slotIndex: Int,
+    animateOnEntry: Boolean,
+    staggerMs: Int,
 ) {
     val density = LocalDensity.current
     val digitH = with(density) { fontSize.toDp() * 1.25f }
     val digitW = with(density) { fontSize.toDp() * 0.62f }
     val digitHPx = with(density) { digitH.toPx() }
-    val anim = remember(slotIndex) { Animatable(targetDigit.toFloat()) }
+    val anim = remember(slotIndex) { Animatable(if (animateOnEntry) 0f else targetDigit.toFloat()) }
+    var firstMount by remember(slotIndex) { mutableStateOf(animateOnEntry) }
 
     LaunchedEffect(targetDigit) {
+        val duration = if (firstMount) {
+            if (staggerMs > 0) delay((slotIndex * staggerMs).toLong())
+            firstMount = false
+            520
+        } else {
+            360
+        }
         anim.animateTo(
             targetValue = targetDigit.toFloat(),
-            animationSpec = tween(durationMillis = 360, easing = MomeMotion.FastOutCubic),
+            animationSpec = tween(durationMillis = duration, easing = MomeMotion.FastOutCubic),
         )
     }
 
@@ -757,4 +827,220 @@ internal fun MomeLookSwitch(
                 )
             },
     )
+}
+
+// ---------------------------------------------------------------------------
+// Reusable Optical Liquid Lens Pill Track (reuses momeHeldLens AGSL shader)
+// ---------------------------------------------------------------------------
+
+@Immutable
+internal data class MomeLensSegmentStyle(
+    val cornerDp: Float = 20f,
+    val trackBg: Color,
+    val trackBorder: Color,
+    val pillFill: Brush,
+    val pillBorder: Color,
+    val insetDp: Float = 3f,
+    val bend: Float = 0.14f,
+    val ends: Float = 0.18f,
+    val shade: Float = 0.10f,
+    val body: Float = 0.06f,
+)
+
+@Composable
+internal fun <T> MomeLiquidLensTrack(
+    items: List<T>,
+    selected: T,
+    onSelect: (T) -> Unit,
+    style: MomeLensSegmentStyle,
+    modifier: Modifier = Modifier,
+    horizontalArrangement: Arrangement.Horizontal = Arrangement.spacedBy(2.dp),
+    pillModifier: (item: T, active: Boolean) -> Modifier = { _, _ -> Modifier },
+    itemContent: @Composable (item: T, active: Boolean) -> Unit,
+) {
+    if (items.isEmpty()) return
+    val haptics = rememberMomeHaptics()
+    val density = LocalDensity.current
+    val insetPx = with(density) { style.insetDp.dp.toPx() }
+    val cornerPx = with(density) { style.cornerDp.dp.toPx() }
+    val pillCornerPx = with(density) { (style.cornerDp - style.insetDp).coerceAtLeast(6f).dp.toPx() }
+    val segmentBounds = remember { mutableStateMapOf<Int, Pair<Float, Float>>() }
+    LaunchedEffect(items.size) {
+        segmentBounds.keys.filter { it >= items.size }.forEach { segmentBounds.remove(it) }
+    }
+
+    val activeIdx = items.indexOf(selected).coerceAtLeast(0)
+    var heldIdx by remember { mutableStateOf<Int?>(null) }
+    val lensActive = heldIdx != null
+    val focusIdx = heldIdx ?: activeIdx
+    val targetPair = segmentBounds[activeIdx]
+    val focusPair = segmentBounds[focusIdx] ?: targetPair
+
+    val animLeft by animateFloatAsState(
+        targetValue = targetPair?.first ?: 0f,
+        animationSpec = MomeMotion.Morph,
+        label = "lensPillLeft",
+    )
+    val animRight by animateFloatAsState(
+        targetValue = targetPair?.second ?: 0f,
+        animationSpec = MomeMotion.Morph,
+        label = "lensPillRight",
+    )
+    val lensLeft by animateFloatAsState(
+        targetValue = focusPair?.first ?: 0f,
+        animationSpec = MomeMotion.Snappy,
+        label = "lensFocusLeft",
+    )
+    val lensRight by animateFloatAsState(
+        targetValue = focusPair?.second ?: 0f,
+        animationSpec = MomeMotion.Snappy,
+        label = "lensFocusRight",
+    )
+    val lensAmount by animateFloatAsState(
+        targetValue = if (lensActive) 1f else 0f,
+        animationSpec = MomeMotion.Snappy,
+        label = "lensTrackAmount",
+    )
+
+    val latestItems by rememberUpdatedState(items)
+    val latestActiveIdx by rememberUpdatedState(activeIdx)
+    val latestOnSelect by rememberUpdatedState(onSelect)
+
+    fun segmentIndexAt(x: Float): Int? {
+        if (segmentBounds.isEmpty()) return null
+        segmentBounds.entries.firstOrNull { (_, lr) -> x >= lr.first && x <= lr.second }?.let { return it.key }
+        return segmentBounds.entries.minByOrNull { (_, lr) ->
+            val mid = (lr.first + lr.second) * 0.5f
+            abs(x - mid)
+        }?.key
+    }
+
+    val shape = RoundedCornerShape(style.cornerDp.dp)
+    Box(
+        modifier = modifier
+            .clip(shape)
+            .background(style.trackBg)
+            .chromeHairline(cornerRadiusDp = style.cornerDp, color = style.trackBorder)
+            .pointerInput(items.size) {
+                val slop = viewConfiguration.touchSlop
+                awaitEachGesture {
+                    val down = awaitFirstDown(requireUnconsumed = false)
+                    val list = latestItems
+                    val startIdx = segmentIndexAt(down.position.x)?.takeIf { it in list.indices }
+                        ?: return@awaitEachGesture
+                    heldIdx = startIdx
+                    var currentIdx = startIdx
+                    var scrubbing = false
+                    try {
+                        while (true) {
+                            val event = awaitPointerEvent()
+                            val change = event.changes.firstOrNull { it.id == down.id } ?: break
+                            if (change.isConsumed) break
+                            val dx = change.position.x - down.position.x
+                            val dy = change.position.y - down.position.y
+                            if (!change.pressed) {
+                                if (!scrubbing) {
+                                    val upIdx = segmentIndexAt(change.position.x)?.takeIf { it in list.indices } ?: currentIdx
+                                    if (upIdx != latestActiveIdx) {
+                                        haptics.play(MomeHapticCue.TICK)
+                                        latestOnSelect(list[upIdx])
+                                    } else {
+                                        haptics.play(MomeHapticCue.TAP)
+                                    }
+                                }
+                                change.consume()
+                                break
+                            }
+                            if (!scrubbing && abs(dx) > slop && abs(dx) >= abs(dy)) {
+                                scrubbing = true
+                            }
+                            if (scrubbing) {
+                                change.consume()
+                                val hit = segmentIndexAt(change.position.x)?.takeIf { it in list.indices }
+                                if (hit != null && hit != currentIdx) {
+                                    currentIdx = hit
+                                    heldIdx = hit
+                                    haptics.play(MomeHapticCue.TICK)
+                                    latestOnSelect(list[hit])
+                                }
+                            }
+                        }
+                    } finally {
+                        heldIdx = null
+                    }
+                }
+            },
+    ) {
+        // Liquid glass lens distortion layer + animated active pill surface behind text
+        Box(
+            modifier = Modifier
+                .matchParentSize()
+                .momeHeldLens {
+                    if (lensAmount < 0.02f || focusPair == null || lensRight - lensLeft < 4f) null
+                    else {
+                        MomeLens(
+                            box = Rect(
+                                left = (lensLeft - 2f).coerceAtLeast(insetPx),
+                                top = insetPx,
+                                right = (lensRight + 2f).coerceAtMost(size.width - insetPx),
+                                bottom = (size.height - insetPx).coerceAtLeast(insetPx + 2f),
+                            ),
+                            amount = lensAmount,
+                            bend = style.bend,
+                            ends = style.ends,
+                            shade = style.shade,
+                            body = style.body,
+                        )
+                    }
+                }
+                .drawBehind {
+                    val hasBounds = targetPair != null && animRight - animLeft > 2f
+                    if (!hasBounds) return@drawBehind
+                    val left = animLeft.coerceIn(insetPx, (size.width - insetPx).coerceAtLeast(insetPx))
+                    val right = animRight.coerceIn(left + 2f, size.width.coerceAtLeast(left + 2f))
+                    val top = insetPx
+                    val pillH = (size.height - insetPx * 2f).coerceAtLeast(2f)
+                    val r = CornerRadius(pillCornerPx.coerceAtMost(cornerPx), pillCornerPx.coerceAtMost(cornerPx))
+                    drawRoundRect(
+                        brush = style.pillFill,
+                        topLeft = Offset(left, top),
+                        size = Size(right - left, pillH),
+                        cornerRadius = r,
+                    )
+                    drawRoundRect(
+                        color = style.pillBorder,
+                        topLeft = Offset(left + 0.5f, top + 0.5f),
+                        size = Size((right - left - 1f).coerceAtLeast(1f), (pillH - 1f).coerceAtLeast(1f)),
+                        cornerRadius = r,
+                        style = Stroke(width = MomeChromeTokens.ChromeOutlineWidthPx),
+                    )
+                },
+        )
+
+        Row(
+            modifier = Modifier
+                .selectableGroup()
+                .padding(style.insetDp.dp),
+            horizontalArrangement = horizontalArrangement,
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            items.forEachIndexed { idx, item ->
+                val active = item == selected
+                Box(
+                    modifier = pillModifier(item, active)
+                        .onGloballyPositioned { coords ->
+                            val x = coords.positionInParent().x
+                            val w = coords.size.width.toFloat()
+                            val next = (x + insetPx) to (x + insetPx + w)
+                            if (segmentBounds[idx] != next && w > 0f) {
+                                segmentBounds[idx] = next
+                            }
+                        },
+                    contentAlignment = Alignment.Center,
+                ) {
+                    itemContent(item, active)
+                }
+            }
+        }
+    }
 }

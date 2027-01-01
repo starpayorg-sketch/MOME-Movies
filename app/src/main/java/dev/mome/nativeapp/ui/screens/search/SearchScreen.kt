@@ -468,7 +468,10 @@ private fun SearchProviderPicker(selected: String, activeProvider: ProviderExten
     }
     Box(Modifier.padding(start = 16.dp, bottom = 4.dp)) {
         Row(
-            Modifier.clip(CircleShape).background(SearchSurface).pressAction { open = true }
+            Modifier
+                .pressAction(tiltDeg = 4f) { open = true }
+                .clip(CircleShape)
+                .background(SearchSurface)
                 .padding(start = 12.dp, end = 8.dp, top = 6.dp, bottom = 6.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {

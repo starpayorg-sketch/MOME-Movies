@@ -92,7 +92,12 @@ internal fun WatchPlayerHost(
             AnimatedContent(
                 targetState = overlay.value,
                 transitionSpec = {
+                    val portalActive = targetState != null && initialState == null && MomePlayPortalRegistry.hasFresh()
                     when {
+                        portalActive -> {
+                            fadeIn(tween(150, easing = MomeMotion.FastOutCubic))
+                                .togetherWith(fadeOut(tween(110)))
+                        }
                         targetState != null && initialState == null -> {
                             (slideInVertically(tween(340, easing = MomeMotion.FastOutCubic)) { it / 3 } +
                                 scaleIn(initialScale = 0.92f, animationSpec = tween(340, easing = MomeMotion.FastOutCubic)) +
@@ -117,7 +122,12 @@ internal fun WatchPlayerHost(
                 targetState = request,
                 contentKey = { it },
                 transitionSpec = {
+                    val portalActive = targetState != null && initialState == null && MomePlayPortalRegistry.hasFresh()
                     when {
+                        portalActive -> {
+                            fadeIn(tween(140, easing = MomeMotion.FastOutCubic))
+                                .togetherWith(fadeOut(tween(110)))
+                        }
                         targetState != null && initialState == null -> {
                             (slideInVertically(tween(340, easing = MomeMotion.FastOutCubic)) { it / 3 } +
                                 scaleIn(initialScale = 0.92f, animationSpec = tween(340, easing = MomeMotion.FastOutCubic)) +

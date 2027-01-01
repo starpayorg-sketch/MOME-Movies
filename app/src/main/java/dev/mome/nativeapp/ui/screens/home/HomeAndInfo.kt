@@ -103,13 +103,20 @@ import dev.mome.nativeapp.Source
         remember(defaultBg, defaultAccent) { SynopsisPalette(defaultBg, defaultAccent, 0.26f) }
     }
     val screenBackdropMod = if (dynamicHomeScreen) {
-        Modifier.background(
-            Brush.verticalGradient(
-                0f to palette.wash,
-                0.55f to palette.wash,
-                1f to defaultBg,
-            ),
-        )
+        Modifier
+            .background(defaultBg)
+            .background(
+                Brush.verticalGradient(
+                    *smoothstepColorStops(
+                        color = palette.wash,
+                        startFrac = 0.28f,
+                        fullFrac = 0.96f,
+                        peakAlpha = 1f,
+                        steps = 12,
+                        invert = true,
+                    ),
+                ),
+            )
     } else {
         Modifier.background(defaultBg)
     }
@@ -128,8 +135,10 @@ import dev.mome.nativeapp.Source
         }
         LazyColumn(
             state = listState,
-            modifier = Modifier.springEdge(anchorTop = true).fillMaxSize(),
-            contentPadding = PaddingValues(bottom = if (dynamicHomeScreen) 128.dp else 32.dp),
+            modifier = Modifier
+                .springEdge(anchorTop = true, startFadeDp = 0.dp, endFadeDp = if (dynamicHomeScreen) 44.dp else 24.dp)
+                .fillMaxSize(),
+            contentPadding = PaddingValues(bottom = if (dynamicHomeScreen) 134.dp else 32.dp),
         ) {
             if (heroSlides.isNotEmpty()) item(key = "home-cover") {
                 MochyHeroCarousel(
@@ -166,11 +175,16 @@ import dev.mome.nativeapp.Source
                 Modifier
                     .align(Alignment.BottomCenter)
                     .fillMaxWidth()
-                    .height(84.dp)
+                    .height(124.dp)
                     .background(
                         Brush.verticalGradient(
-                            0f to Color.Transparent,
-                            1f to defaultBg.copy(alpha = 0.92f),
+                            *smoothstepColorStops(
+                                color = defaultBg,
+                                startFrac = 0f,
+                                fullFrac = 0.96f,
+                                peakAlpha = 0.96f,
+                                steps = 12,
+                            ),
                         ),
                     ),
             )
@@ -195,10 +209,10 @@ import dev.mome.nativeapp.Source
             Text(
                 "See all",
                 Modifier
+                    .pressAction(tiltDeg = 4f, onClick = { onCollection(title) })
                     .clip(androidx.compose.foundation.shape.CircleShape)
                     .background(MomeButtonChipFill)
                     .chromeHairline(-1f, color = MomeButtonChipBorder)
-                    .pressAction(tiltDeg = 4f, onClick = { onCollection(title) })
                     .padding(horizontal = 12.dp, vertical = 5.dp),
                 color = MomeButtonTint,
                 style = MaterialTheme.typography.labelLarge,
@@ -526,6 +540,30 @@ import dev.mome.nativeapp.Source
                     }
                 }
             }
+        }
+        item(key = "synopsis-gallery") {
+            val epStills = remember(resolvedEpisodes) {
+                resolvedEpisodes.values.flatten().mapNotNull { row ->
+                    listOf("still", "image", "thumb", "thumbnail").firstNotNullOfOrNull { k ->
+                        row[k]?.toString()?.takeIf { it.startsWith("http") }
+                    }
+                }.distinct().take(6)
+            }
+            MovieGallerySection(
+                title = movie.title,
+                type = movie.type,
+                year = movie.year,
+                imdbId = storyIdentity.imdbId.ifBlank { extendedDetails?.imdbId.orEmpty() },
+                tmdbId = storyIdentity.tmdbId.ifBlank { extendedDetails?.tmdbId.orEmpty() },
+                sourceUrl = resolvedContent?.ref?.link.orEmpty(),
+                sourceProviderName = resolvedContent?.ref?.provider?.displayName
+                    ?.ifBlank { resolvedContent?.ref?.provider?.value.orEmpty() }
+                    .orEmpty(),
+                providerMetadata = resolvedContent?.metadata,
+                episodeStills = epStills,
+                fallbackBackdrops = listOf(movie.backdrop, movie.poster).filter(String::isNotBlank),
+                palette = palette,
+            )
         }
     }
 

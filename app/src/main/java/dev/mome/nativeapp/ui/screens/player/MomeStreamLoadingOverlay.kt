@@ -1,6 +1,7 @@
 package dev.mome.nativeapp.ui.screens
 
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.animateFloat
@@ -30,23 +31,30 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.layout.boundsInRoot
+import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.util.lerp
 import coil.compose.AsyncImage
 import coil.compose.SubcomposeAsyncImage
 import coil.compose.SubcomposeAsyncImageContent
@@ -71,12 +79,23 @@ internal fun MomeStreamLoadingOverlay(
     modifier: Modifier = Modifier,
 ) {
     val context = LocalContext.current
-    val resolvedStickerUrl = remember(logoUrl, imdbId) {
-        synopsisLogoUrl(logoUrl, imdbId)
+    val portalSnap = remember { MomePlayPortalRegistry.consumeFresh() }
+    val portalActive = portalSnap?.stickerRect != null
+    var targetStickerBounds by remember(portalSnap?.id) { mutableStateOf<Rect?>(null) }
+    val portalFly = remember(portalSnap?.id) { Animatable(if (portalActive) 0f else 1f) }
+    LaunchedEffect(portalSnap?.id, targetStickerBounds != null) {
+        if (portalActive && targetStickerBounds != null && portalFly.value < 1f) {
+            portalFly.animateTo(1f, MomeMotion.PlayerSheet)
+        }
     }
-    val posterRequest = remember(posterArt, context) {
+
+    val effectiveArt = posterArt.ifBlank { portalSnap?.artwork.orEmpty() }
+    val resolvedStickerUrl = remember(logoUrl, imdbId, portalSnap?.stickerUrl) {
+        synopsisLogoUrl(logoUrl, imdbId) ?: portalSnap?.stickerUrl
+    }
+    val posterRequest = remember(effectiveArt, context) {
         ImageRequest.Builder(context)
-            .data(posterArt)
+            .data(effectiveArt)
             .size(720, 480)
             .crossfade(220)
             .build()
@@ -127,8 +146,12 @@ internal fun MomeStreamLoadingOverlay(
         label = "barSheenSweep",
     )
 
-    val accentGlow = palette?.accent?.takeIf { it.alpha > 0.1f } ?: Color(0xFFE50914)
+    val accentGlow = palette?.accent?.takeIf { it.alpha > 0.1f }
+        ?: portalSnap?.accentColor?.takeIf { it.alpha > 0.1f }
+        ?: Color(0xFFE50914)
     val washColor = palette?.wash?.copy(alpha = 0.94f) ?: Color(0xFF0A0B0F)
+    val chromeBloom = if (portalActive) smoothstepF(0.18f, 0.88f, portalFly.value) else 1f
+    val floatMix = if (portalActive) smoothstepF(0.70f, 1f, portalFly.value) else 1f
 
     AnimatedVisibility(
         visible = visible,
@@ -143,14 +166,14 @@ internal fun MomeStreamLoadingOverlay(
                 .background(Color(0xFF090A0E)),
             contentAlignment = Alignment.Center,
         ) {
-            if (posterArt.isNotBlank()) {
+            if (effectiveArt.isNotBlank()) {
                 AsyncImage(
                     model = posterRequest,
                     contentDescription = null,
                     contentScale = ContentScale.Crop,
                     modifier = Modifier
                         .fillMaxSize()
-                        .alpha(0.24f),
+                        .alpha(0.24f * chromeBloom),
                 )
             }
             Box(
@@ -159,7 +182,7 @@ internal fun MomeStreamLoadingOverlay(
                     .background(
                         Brush.verticalGradient(
                             0f to Color.Black.copy(alpha = 0.65f),
-                            0.5f to washColor.copy(alpha = 0.72f),
+                            0.5f to washColor.copy(alpha = 0.72f * chromeBloom),
                             1f to Color.Black.copy(alpha = 0.92f),
                         ),
                     ),
@@ -170,7 +193,7 @@ internal fun MomeStreamLoadingOverlay(
                     .background(
                         Brush.radialGradient(
                             colors = listOf(
-                                accentGlow.copy(alpha = 0.20f),
+                                accentGlow.copy(alpha = 0.22f * chromeBloom),
                                 Color.Transparent,
                             ),
                             radius = if (fullscreen) 700f else 480f,
@@ -197,34 +220,60 @@ internal fun MomeStreamLoadingOverlay(
                     )
                 }
 
-                // Floating movie PNG wordmark / sticker
+                // Stationary layout anchor measures true resting slot in root coordinates for portal flight
                 Box(
                     modifier = Modifier
-                        .graphicsLayer {
-                            translationY = floatYDp * density
-                            scaleX = breathScale
-                            scaleY = breathScale
+                        .onGloballyPositioned { coords ->
+                            if (coords.isAttached && targetStickerBounds == null) {
+                                targetStickerBounds = coords.boundsInRoot()
+                            }
                         }
                         .padding(bottom = 2.dp),
                     contentAlignment = Alignment.Center,
                 ) {
-                    if (stickerRequest == null) {
-                        fallbackWordmark()
-                    } else {
-                        SubcomposeAsyncImage(
-                            model = stickerRequest,
-                            contentDescription = title,
-                            contentScale = ContentScale.Fit,
-                            alignment = Alignment.Center,
-                            loading = { fallbackWordmark() },
-                            error = { fallbackWordmark() },
-                            success = {
-                                SubcomposeAsyncImageContent(
-                                    modifier = Modifier.widthIn(max = if (fullscreen) 260.dp else 200.dp)
-                                        .height(if (fullscreen) 92.dp else 68.dp),
-                                )
-                            },
-                        )
+                    Box(
+                        modifier = Modifier.graphicsLayer {
+                            val src = portalSnap?.stickerRect
+                            val dst = targetStickerBounds
+                            if (portalActive && src != null && dst != null && dst.width > 4f) {
+                                val t = MomeMotion.FastOutCubic.transform(portalFly.value.coerceIn(0f, 1f))
+                                val initScale = (src.width / dst.width).coerceIn(0.35f, 1.85f)
+                                val dx = (src.center.x - dst.center.x) * (1f - t)
+                                val dy = (src.center.y - dst.center.y) * (1f - t)
+                                val s = lerp(initScale, 1f, t) * lerp(1f, breathScale, floatMix)
+                                translationX = dx
+                                translationY = dy + floatYDp * density * floatMix
+                                scaleX = s
+                                scaleY = s
+                                alpha = 1f
+                            } else if (portalActive) {
+                                alpha = 0f
+                            } else {
+                                translationY = floatYDp * density
+                                scaleX = breathScale
+                                scaleY = breathScale
+                            }
+                        },
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        if (stickerRequest == null) {
+                            fallbackWordmark()
+                        } else {
+                            SubcomposeAsyncImage(
+                                model = stickerRequest,
+                                contentDescription = title,
+                                contentScale = ContentScale.Fit,
+                                alignment = Alignment.Center,
+                                loading = { fallbackWordmark() },
+                                error = { fallbackWordmark() },
+                                success = {
+                                    SubcomposeAsyncImageContent(
+                                        modifier = Modifier.widthIn(max = if (fullscreen) 260.dp else 200.dp)
+                                            .height(if (fullscreen) 92.dp else 68.dp),
+                                    )
+                                },
+                            )
+                        }
                     }
                 }
 
@@ -233,6 +282,10 @@ internal fun MomeStreamLoadingOverlay(
                     modifier = Modifier
                         .fillMaxWidth()
                         .height(6.dp)
+                        .graphicsLayer {
+                            alpha = chromeBloom
+                            translationY = (1f - chromeBloom) * 10.dp.toPx()
+                        }
                         .clip(CircleShape)
                         .background(Color.White.copy(alpha = 0.14f))
                         .border(0.5.dp, Color.White.copy(alpha = 0.14f), CircleShape),
@@ -273,7 +326,9 @@ internal fun MomeStreamLoadingOverlay(
 
                 // Status step label + exact load percentage
                 Row(
-                    modifier = Modifier.fillMaxWidth(),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .graphicsLayer { alpha = chromeBloom },
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(10.dp),
                 ) {

@@ -3,6 +3,9 @@ package dev.mome.nativeapp.ui.screens
 import android.net.Uri
 import android.util.LruCache
 import androidx.compose.animation.animateContentSize
+import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.tween
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -21,6 +24,8 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
@@ -543,7 +548,15 @@ private data class StatChipItem(
     val text: String,
     val label: String,
     val iconColor: Color? = null,
+    val progressFraction: Float? = null,
+    val useOdometer: Boolean = false,
 )
+
+private fun parseScoreFraction(raw: String, scaleTen: Boolean): Float? {
+    val clean = Regex("""(\d+(?:\.\d+)?)""").find(raw)?.groupValues?.getOrNull(1)?.toFloatOrNull() ?: return null
+    val denom = if (scaleTen && clean <= 10f && !raw.contains('%')) 10f else 100f
+    return (clean / denom).coerceIn(0f, 1f)
+}
 
 @Composable
 private fun StatChipsRow(
@@ -555,12 +568,39 @@ private fun StatChipsRow(
         buildList {
             if (current != null) {
                 if (current.imdbRating.isNotBlank()) {
-                    add(StatChipItem("star", current.imdbRating, "IMDb", Color(0xFFFFC107)))
+                    add(
+                        StatChipItem(
+                            icon = "star",
+                            text = current.imdbRating,
+                            label = "IMDb",
+                            iconColor = Color(0xFFFFC107),
+                            progressFraction = parseScoreFraction(current.imdbRating, scaleTen = true),
+                            useOdometer = true,
+                        ),
+                    )
                 }
                 if (current.tomatoRating.isNotBlank()) {
-                    add(StatChipItem("tomato", current.tomatoRating, "Rotten Tomatoes", Color(0xFFFF5252)))
+                    add(
+                        StatChipItem(
+                            icon = "tomato",
+                            text = current.tomatoRating,
+                            label = "Rotten Tomatoes",
+                            iconColor = Color(0xFFFF5252),
+                            progressFraction = parseScoreFraction(current.tomatoRating, scaleTen = false),
+                            useOdometer = true,
+                        ),
+                    )
                 } else if (current.simklRating.isNotBlank()) {
-                    add(StatChipItem("star", current.simklRating, "Simkl", Color(0xFFFFC107)))
+                    add(
+                        StatChipItem(
+                            icon = "star",
+                            text = current.simklRating,
+                            label = "Simkl",
+                            iconColor = Color(0xFFFFC107),
+                            progressFraction = parseScoreFraction(current.simklRating, scaleTen = true),
+                            useOdometer = true,
+                        ),
+                    )
                 }
                 if (current.runtime.isNotBlank()) {
                     add(StatChipItem("clock", current.runtime, "Runtime", Color.White.copy(alpha = 0.85f)))
@@ -586,25 +626,78 @@ private fun StatChipsRow(
     if (chips.isEmpty()) return
 
     LazyRow(
-        Modifier.fillMaxWidth().padding(vertical = 4.dp),
+        Modifier
+            .fillMaxWidth()
+            .springEdge(horizontal = true, startFadeDp = 0.dp, endFadeDp = 20.dp)
+            .padding(vertical = 4.dp),
         horizontalArrangement = Arrangement.spacedBy(8.dp),
     ) {
-        items(chips) { chip ->
+        items(chips, key = { "${it.label}:${it.text}" }) { chip ->
+            val accent = chip.iconColor ?: MomeButtonTint
+            val arcAnim = remember(chip.label, chip.progressFraction) { Animatable(0f) }
+            LaunchedEffect(chip.label, chip.progressFraction) {
+                val target = chip.progressFraction ?: return@LaunchedEffect
+                arcAnim.animateTo(target, tween(durationMillis = 680, easing = MomeMotion.FastOutCubic))
+            }
             Row(
                 modifier = Modifier
                     .clip(CircleShape)
                     .background(Color.White.copy(alpha = 0.08f), CircleShape)
-                    .border(0.5.dp, Color.White.copy(alpha = 0.16f), CircleShape)
+                    .frostGrainOverlay()
+                    .chromeHairline(-1f, color = Color.White.copy(alpha = 0.16f))
                     .padding(horizontal = 12.dp, vertical = 6.dp),
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                horizontalArrangement = Arrangement.spacedBy(7.dp),
             ) {
-                MomeIcon(
-                    name = chip.icon,
-                    size = 13.dp,
-                    color = chip.iconColor ?: MomeButtonTint,
-                )
-                Text(chip.text, color = Color.White, style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.SemiBold)
+                if (chip.progressFraction != null) {
+                    Box(Modifier.size(20.dp), contentAlignment = Alignment.Center) {
+                        Canvas(Modifier.fillMaxSize()) {
+                            val stroke = 2.dp.toPx()
+                            drawArc(
+                                color = accent.copy(alpha = 0.22f),
+                                startAngle = 0f,
+                                sweepAngle = 360f,
+                                useCenter = false,
+                                style = Stroke(width = stroke),
+                            )
+                            drawArc(
+                                color = accent,
+                                startAngle = -90f,
+                                sweepAngle = 360f * arcAnim.value.coerceIn(0f, 1f),
+                                useCenter = false,
+                                style = Stroke(width = stroke, cap = StrokeCap.Round),
+                            )
+                        }
+                        MomeIcon(
+                            name = chip.icon,
+                            size = 10.dp,
+                            color = accent,
+                        )
+                    }
+                } else {
+                    MomeIcon(
+                        name = chip.icon,
+                        size = 13.dp,
+                        color = accent,
+                    )
+                }
+                if (chip.useOdometer) {
+                    MomeOdometerText(
+                        value = chip.text,
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = Color.White,
+                        animateOnEntry = true,
+                        staggerMs = 45,
+                    )
+                } else {
+                    Text(
+                        chip.text,
+                        color = Color.White,
+                        style = MaterialTheme.typography.labelMedium,
+                        fontWeight = FontWeight.SemiBold,
+                    )
+                }
                 Text(chip.label, color = MomeMuted, style = MaterialTheme.typography.labelSmall)
             }
         }

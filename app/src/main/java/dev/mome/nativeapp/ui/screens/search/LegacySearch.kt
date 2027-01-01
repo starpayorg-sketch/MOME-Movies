@@ -400,13 +400,20 @@ internal fun ProviderHomeScreen(
         snapshotFlow(heroScrollProgress).collect { onScrollFraction?.invoke(it) }
     }
     val screenBackdropMod = if (dynamicHomeScreen) {
-        Modifier.background(
-            Brush.verticalGradient(
-                0f to palette.wash,
-                0.55f to palette.wash,
-                1f to defaultBg,
-            ),
-        )
+        Modifier
+            .background(defaultBg)
+            .background(
+                Brush.verticalGradient(
+                    *smoothstepColorStops(
+                        color = palette.wash,
+                        startFrac = 0.28f,
+                        fullFrac = 0.96f,
+                        peakAlpha = 1f,
+                        steps = 12,
+                        invert = true,
+                    ),
+                ),
+            )
     } else {
         Modifier.background(defaultBg)
     }
@@ -424,8 +431,10 @@ internal fun ProviderHomeScreen(
         }
         LazyColumn(
             state = listState,
-            modifier = Modifier.springEdge(anchorTop = true).fillMaxSize(),
-            contentPadding = PaddingValues(bottom = if (dynamicHomeScreen) 128.dp else 32.dp),
+            modifier = Modifier
+                .springEdge(anchorTop = true, startFadeDp = 0.dp, endFadeDp = if (dynamicHomeScreen) 44.dp else 24.dp)
+                .fillMaxSize(),
+            contentPadding = PaddingValues(bottom = if (dynamicHomeScreen) 134.dp else 32.dp),
         ) {
             if (heroSlides.isNotEmpty()) item(key = "home-cover") {
                 MochyHeroCarousel(
@@ -462,12 +471,12 @@ internal fun ProviderHomeScreen(
                             Text(
                                 "Browse genres",
                                 Modifier
-                                    .clip(androidx.compose.foundation.shape.CircleShape)
-                                    .background(MomeButtonChipFill)
-                                    .chromeHairline(-1f, color = MomeButtonChipBorder)
                                     .pressAction(tiltDeg = 4f) {
                                         onSelectGenre(mapOf("provider" to section.provider.value, "title" to "Genres", "filter" to "__genres"))
                                     }
+                                    .clip(androidx.compose.foundation.shape.CircleShape)
+                                    .background(MomeButtonChipFill)
+                                    .chromeHairline(-1f, color = MomeButtonChipBorder)
                                     .padding(horizontal = 14.dp, vertical = 7.dp),
                                 color = MomeButtonTint,
                                 style = MaterialTheme.typography.labelLarge,
@@ -495,10 +504,10 @@ internal fun ProviderHomeScreen(
                             Text(
                                 "See all",
                                 Modifier
+                                    .pressAction(tiltDeg = 4f, onClick = openCatalog)
                                     .clip(androidx.compose.foundation.shape.CircleShape)
                                     .background(MomeButtonChipFill)
                                     .chromeHairline(-1f, color = MomeButtonChipBorder)
-                                    .pressAction(tiltDeg = 4f, onClick = openCatalog)
                                     .padding(horizontal = 12.dp, vertical = 5.dp),
                                 color = MomeButtonTint,
                                 style = MaterialTheme.typography.labelLarge,
@@ -536,11 +545,16 @@ internal fun ProviderHomeScreen(
                 Modifier
                     .align(Alignment.BottomCenter)
                     .fillMaxWidth()
-                    .height(84.dp)
+                    .height(124.dp)
                     .background(
                         Brush.verticalGradient(
-                            0f to Color.Transparent,
-                            1f to defaultBg.copy(alpha = 0.92f),
+                            *smoothstepColorStops(
+                                color = defaultBg,
+                                startFrac = 0f,
+                                fullFrac = 0.96f,
+                                peakAlpha = 0.96f,
+                                steps = 12,
+                            ),
                         ),
                     ),
             )
@@ -1170,6 +1184,24 @@ internal fun ProviderContentScreen(
                         )
                     }
                 }
+            }
+            item(key = "search-synopsis-gallery") {
+                val epStills = remember(activeTmdbEpisodes) {
+                    activeTmdbEpisodes.values.mapNotNull { it.stillUrl.takeIf(String::isNotBlank) }.distinct().take(6)
+                }
+                MovieGallerySection(
+                    title = resolvedTitle,
+                    type = resolvedType,
+                    year = resolvedYear,
+                    imdbId = resolvedImdb.ifBlank { extendedDetails?.imdbId.orEmpty() },
+                    tmdbId = storyIdentity.tmdbId.ifBlank { extendedDetails?.tmdbId.orEmpty() },
+                    sourceUrl = activeItem.link,
+                    sourceProviderName = activeItem.provider.displayName.ifBlank { activeItem.provider.value },
+                    providerMetadata = metadata,
+                    episodeStills = epStills,
+                    fallbackBackdrops = listOf(backdrop, activeItem.image).filter(String::isNotBlank),
+                    palette = palette,
+                )
             }
             item(key = "search-synopsis-cast") {
                 val mergedCast = remember(metadata, extendedDetails) {
